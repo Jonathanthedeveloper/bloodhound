@@ -1463,6 +1463,7 @@ struct Options {
     uint32_t grid_threads = 65536;
     uint32_t tg_size = 256;
     bool quiet = false;
+    bool info = false;       // print template candidate count and exit
     bool cpu_pbkdf2 = false; // target mode: force CPU PBKDF2 instead of Metal
     bool forever = false;    // generate mode: run until interrupted / --seconds
     int word_count = 0; // generate mode: 12 or 24
@@ -1511,7 +1512,8 @@ static void usage(const char *argv0) {
         << "  --cpu-pbkdf2       target mode: derive seeds on CPU instead of Metal GPU\n"
         << "  --gpu-secp         target mode, secp256k1 chains: batch EC key derivation\n"
         << "                     on the GPU (experimental; see README perf notes)\n"
-        << "  --quiet            suppress progress lines\n";
+        << "  --quiet            suppress progress lines\n"
+        << "  --info             print the template's candidate count and exit\n";
 }
 
 // Classify one template token. Returns:
@@ -2287,18 +2289,46 @@ static bool run_fe_selftest(const std::string &exe, int n) {
 
 // Validate the GPU secp256k1 k*G implementation against OpenSSL over n random
 // scalars (plus k=1,2). Returns true on an exact match for all.
+// Precompute the windowed fixed-base table for the comb kernel: 64 four-bit
+// windows x 16 digits; entry [i][d] = (d * 2^(4i)) * G as affine X||Y (32 BE
+// bytes each). Digit 0 is the identity and left zero. 64 KiB total.
+static std::vector<unsigned char> build_comb_table() {
+    std::vector<unsigned char> tbl((size_t)64 * 16 * 64, 0);
+    EC_GROUP *grp = EC_GROUP_new_by_curve_name(NID_secp256k1);
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *s = BN_new(), *x = BN_new(), *y = BN_new();
+    EC_POINT *P = EC_POINT_new(grp);
+    for (int i = 0; i < 64; ++i) {
+        for (int d = 1; d < 16; ++d) {
+            BN_set_word(s, (BN_ULONG)d);
+            BN_lshift(s, s, 4 * i);              // s = d * 2^(4i)
+            EC_POINT_mul(grp, P, s, nullptr, nullptr, ctx); // s*G
+            EC_POINT_get_affine_coordinates(grp, P, x, y, ctx);
+            unsigned char *e = tbl.data() + (size_t)(i * 16 + d) * 64;
+            BN_bn2binpad(x, e, 32);
+            BN_bn2binpad(y, e + 32, 32);
+        }
+    }
+    EC_POINT_free(P); BN_free(s); BN_free(x); BN_free(y);
+    BN_CTX_free(ctx); EC_GROUP_free(grp);
+    return tbl;
+}
+
 static bool run_secp_selftest(const std::string &exe, int n) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::cerr << "No Metal device\n"; return false; }
         id<MTLLibrary> lib = load_secp_library(device, exe);
         if (!lib) return false;
-        id<MTLFunction> fn = [lib newFunctionWithName:@"secp_pub_kernel"];
-        if (!fn) { std::cerr << "secp_pub_kernel not found\n"; return false; }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"secp_pub_comb_kernel"];
+        if (!fn) { std::cerr << "secp_pub_comb_kernel not found\n"; return false; }
         NSError *err = nil;
         id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) { std::cerr << "pipeline error\n"; return false; }
         id<MTLCommandQueue> queue = [device newCommandQueue];
+        std::vector<unsigned char> tbl = build_comb_table();
+        id<MTLBuffer> tbuf = [device newBufferWithLength:tbl.size() options:MTLResourceStorageModeShared];
+        memcpy([tbuf contents], tbl.data(), tbl.size());
 
         if (n < 2) n = 2;
         std::vector<unsigned char> scalars((size_t)n * 32, 0);
@@ -2325,6 +2355,7 @@ static bool run_secp_selftest(const std::string &exe, int n) {
         [enc setBuffer:sbuf offset:0 atIndex:0];
         [enc setBuffer:obuf offset:0 atIndex:1];
         [enc setBuffer:cbuf offset:0 atIndex:2];
+        [enc setBuffer:tbuf offset:0 atIndex:3];
         NSUInteger tg = std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup);
         NSUInteger ng = (n + tg - 1) / tg;
         [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -2405,7 +2436,7 @@ struct GpuSecp {
     id<MTLDevice> device = nil;
     id<MTLComputePipelineState> pso = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLBuffer> sbuf = nil, obuf = nil, cbuf = nil;
+    id<MTLBuffer> sbuf = nil, obuf = nil, cbuf = nil, tbuf = nil;
     size_t cap = 0;
     NSUInteger tg = 256;
 
@@ -2414,14 +2445,17 @@ struct GpuSecp {
         if (!device) { std::cerr << "No Metal device\n"; return false; }
         id<MTLLibrary> lib = load_secp_library(device, exe);
         if (!lib) return false;
-        id<MTLFunction> fn = [lib newFunctionWithName:@"secp_pub_kernel"];
-        if (!fn) { std::cerr << "secp_pub_kernel not found\n"; return false; }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"secp_pub_comb_kernel"];
+        if (!fn) { std::cerr << "secp_pub_comb_kernel not found\n"; return false; }
         NSError *err = nil;
         pso = [device newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) { std::cerr << "secp pipeline error\n"; return false; }
         queue = [device newCommandQueue];
         tg = std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup);
         cbuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        std::vector<unsigned char> tbl = build_comb_table();
+        tbuf = [device newBufferWithLength:tbl.size() options:MTLResourceStorageModeShared];
+        memcpy([tbuf contents], tbl.data(), tbl.size());
         return true;
     }
     void ensure(size_t n) {
@@ -2441,6 +2475,7 @@ struct GpuSecp {
         [enc setBuffer:sbuf offset:0 atIndex:0];
         [enc setBuffer:obuf offset:0 atIndex:1];
         [enc setBuffer:cbuf offset:0 atIndex:2];
+        [enc setBuffer:tbuf offset:0 atIndex:3];
         NSUInteger ng = (n + tg - 1) / tg;
         [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         [enc endEncoding];
@@ -2573,10 +2608,19 @@ int main(int argc, char **argv) {
             else if (a == "--threads") opt.grid_threads = (uint32_t)need_u64("--threads");
             else if (a == "--cpu-pbkdf2") opt.cpu_pbkdf2 = true;
             else if (a == "--gpu-secp") opt.gpu_secp = true;
+            else if (a == "--info") opt.info = true;
             else if (a == "--forever" || a == "--infinite") opt.forever = true;
             else if (a == "--quiet") opt.quiet = true;
             else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
             else { std::cerr << "Unknown arg: " << a << "\n"; usage(argv[0]); return 2; }
+        }
+
+        if (opt.info) {
+            SolverConfig cfg;
+            bool all_fixed = false;
+            if (!parse_template_config(opt, cfg, all_fixed)) return 2;
+            std::cout << cfg.total << "\n";
+            return 0;
         }
 
         if (opt.mode == "secp-selftest") {

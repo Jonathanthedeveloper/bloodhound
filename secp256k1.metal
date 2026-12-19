@@ -230,6 +230,25 @@ static void scalar_mult_G_jac(const thread uint k[8], thread JPoint &R) {
     }
 }
 
+// Windowed fixed-base k*G using a precomputed table of G multiples. The 256-bit
+// scalar is split into 64 four-bit windows; window i's digit d selects the
+// affine point (d * 2^(4i)) * G from `table` (laid out as 64*16 entries of
+// X||Y, 32 big-endian bytes each; digit 0 unused). 64 point-additions, no
+// doublings. Returns the Jacobian point; the CPU does the affine conversion.
+static inline void load_be32(device const uchar *p, thread uint out[8]);
+static void scalar_mult_G_comb(const thread uint k[8], device const uchar *table, thread JPoint &R) {
+    fe_zero(R.X); fe_zero(R.Y); fe_zero(R.Z); // infinity
+    for (uint i = 0; i < 64; ++i) {
+        uint d = (k[i >> 3] >> ((i & 7u) * 4u)) & 0xfu;
+        if (d == 0) continue;
+        device const uchar *e = table + (uint)((i * 16u + d) * 64u);
+        uint tx[8], ty[8];
+        load_be32(e, tx);
+        load_be32(e + 32, ty);
+        JPoint T; j_add_affine(T, R, tx, ty); R = T;
+    }
+}
+
 static inline void load_be32(device const uchar *p, thread uint out[8]) {
     // 32 big-endian bytes -> little-endian limbs.
     for (uint i = 0; i < 8; ++i) {
@@ -274,6 +293,20 @@ kernel void secp_pub_kernel(device const uchar *scalars [[buffer(0)]],
     if (gid >= count) return;
     uint k[8]; load_be32(scalars + gid * 32, k);
     JPoint R; scalar_mult_G_jac(k, R);
+    store_be32(out + gid * 96, R.X);
+    store_be32(out + gid * 96 + 32, R.Y);
+    store_be32(out + gid * 96 + 64, R.Z);
+}
+
+// Windowed (comb) variant: same output, using the precomputed G-multiples table.
+kernel void secp_pub_comb_kernel(device const uchar *scalars [[buffer(0)]],
+                                 device uchar *out [[buffer(1)]],
+                                 constant uint &count [[buffer(2)]],
+                                 device const uchar *table [[buffer(3)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    uint k[8]; load_be32(scalars + gid * 32, k);
+    JPoint R; scalar_mult_G_comb(k, table, R);
     store_be32(out + gid * 96, R.X);
     store_be32(out + gid * 96 + 32, R.Y);
     store_be32(out + gid * 96 + 64, R.Z);

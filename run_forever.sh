@@ -4,13 +4,14 @@
 # Usage:
 #   ./run_forever.sh <TARGET_BASE58> <TEMPLATE> [START] [END_EXCLUSIVE] [CHUNK] [OUTDIR]
 #
-# TEMPLATE is a quoted 12- or 24-word BIP-39 phrase where each missing word is
-# written as ? (up to 5 blanks). Example:
-#   ./run_forever.sh <ADDRESS> 'video ? quick rack ? soldier pipe lecture ginger motion enlist ? melt remove auto mosquito ? blue online adjust wire ? daring emotion'
+# TEMPLATE is a quoted 12- or 24-word BIP-39 template (up to 5 blanks). Each
+# missing word can be a plain ? blank or any bloodhound mask (glob, regex,
+# fuzzy, list). Example:
+#   ./run_forever.sh <ADDRESS> 'video ?????? quick rack ???er soldier pipe lecture ginger motion enlist ????? melt remove auto mosquito ??? blue online adjust wire ???? daring emotion'
 #
 # Defaults:
 #   START  = 0
-#   END    = 1 << (11 * number_of_blanks)
+#   END    = total candidate count for the template (masks included)
 #   CHUNK  = 68719476736   (2^36; also capped to the remaining range)
 #   OUTDIR = ./brute
 #
@@ -33,22 +34,15 @@ if (( NWORDS != 12 && NWORDS != 24 )); then
   exit 2
 fi
 
-BLANKS=0
-for t in $TOKS; do
-  if [[ "$t" == "?" || "$t" == "_" || "$t" == "*" ]]; then
-    (( BLANKS++ ))
-  fi
-done
-if (( BLANKS == 0 )); then
-  echo "Template has no blanks; use ./bloodhound target --template ... directly." >&2
-  exit 2
-fi
-if (( BLANKS > 5 )); then
-  echo "At most 5 blanks are supported, got $BLANKS" >&2
+# Ask bloodhound for the exact candidate count. This covers plain `?` blanks
+# and all mask forms (glob, regex, fuzzy, list) with one source of truth.
+TOTAL="$(./bloodhound scan --template "$TEMPLATE" --info)" || exit 2
+if [[ ! "$TOTAL" =~ '^[0-9]+$' ]]; then
+  echo "Could not determine template search space" >&2
   exit 2
 fi
 
-DEFAULT_END=$(( 1 << (11 * BLANKS) ))
+DEFAULT_END="$TOTAL"
 START="${3:-0}"
 END="${4:-$DEFAULT_END}"
 CHUNK="${5:-68719476736}"
@@ -68,7 +62,7 @@ if [[ -f "$CKPT" ]]; then
   fi
 fi
 
-echo "target=$TARGET words=$NWORDS blanks=$BLANKS start=$START end=$END chunk=$CHUNK" | tee -a "$LOG"
+echo "target=$TARGET words=$NWORDS candidates=$TOTAL start=$START end=$END chunk=$CHUNK" | tee -a "$LOG"
 echo "template=$TEMPLATE" >> "$LOG"
 
 while (( START < END )); do

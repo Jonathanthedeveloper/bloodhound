@@ -392,7 +392,7 @@ privhex: 37df573b3ac4ad5b522e064e25b63ea16bcbe79d449e81a0268d1047948bb445
 Defaults:
 
 - `START = 0` (or the saved checkpoint if one exists)
-- `END = 1 << (11 * number_of_blanks)`
+- `END = total candidate count for the template` (masks included; plain `?` blanks give `2^(11 * B)` as before)
 - `CHUNK = 68719476736` (`2^36`, capped to the remaining range)
 - `OUTDIR = ./brute`
 
@@ -432,6 +432,29 @@ terminals. Point each shard at its own output directory:
 ./bloodhound target --target <ADDRESS> --template '<template>' --start 0 --count 268435456
 ```
 
+`run_shards.sh` automates the split into N equal shards, launches the ones this
+host owns, gives each its own checkpoint directory, and stops the rest as soon
+as one shard finds a match (exit 0):
+
+```sh
+# All shards on this host (only useful on a multi-GPU host; see caveat below)
+./run_shards.sh <ADDRESS> '<template>' 4 ./brute-shards 17179869184
+
+# Multi-machine: same command on every host, different SHARDS list
+SHARDS="0 1 2 3" ./run_shards.sh <ADDRESS> '<template>' 16 ./brute-shards
+SHARDS="4 5 6 7" ./run_shards.sh <ADDRESS> '<template>' 16 ./brute-shards
+```
+
+Exit status: `0` match found, `1` all owned shards exhausted with no match,
+`3` a shard failed (e.g. runtime error).
+
+**Single-machine caveat:** the solver already uses all CPU cores and 100% of the
+default Metal GPU, so running several shards at once on one Mac only makes them
+contend for the same GPU/cores — total throughput does not increase. Parallel
+shards pay off across separate machines (or separate GPUs). On macOS `bloodhound`
+opens the system default Metal device only; a multi-GPU host still needs a
+device-selection option or one VM per GPU.
+
 ---
 
 ## Options reference
@@ -452,6 +475,7 @@ terminals. Point each shard at its own output directory:
 --threads N        GPU grid threads (default 65536)
 --cpu-pbkdf2       target mode: derive seeds on CPU instead of Metal GPU
 --quiet            suppress progress/statistics lines
+--info             print the template's candidate count and exit
 --words 12|24      generate: word count (required)
 --phrase STR       derive/check: complete 12- or 24-word phrase
 --target ADDR      target: address to match (required)
@@ -509,13 +533,23 @@ in parallel:
 ./bloodhound target --target 0x… --chain ethereum --gpu-secp --template '…'
 ```
 
-Results are verified identical to the CPU path. **Performance caveat:** on this
-M5 the 10 CPU cores (with hardware SHA) are very fast, and the current kernel
-uses plain double-and-add with no CPU/GPU overlap, so `--gpu-secp` currently
-*matches* rather than beats the CPU path (~20 s vs ~15 s on a 12-word, 2-blank
-Ethereum search). Making it a clear win needs a windowed fixed-base `k*G` table
-(~3–4x fewer point ops) and double-buffered CPU/GPU overlap; both are planned.
-It is off by default.
+The `k*G` kernel uses a **windowed fixed-base (comb) table**: a 64 KiB table of
+`G` multiples (64 four-bit windows x 16 digits) is precomputed on the CPU and
+uploaded once, so each scalar multiply is 64 point-additions with no doublings.
+This runs at **~1.39 M k*G/s** on the M5 (vs ~96 k/s for plain double-and-add,
+and ~7.8 k/s on one OpenSSL CPU core) — verified identical to OpenSSL by
+`secp-selftest`.
+
+Results are verified identical to the CPU path (ETH, BTC). **Performance note:**
+on this M5 `--gpu-secp` is now *on par with* the default path (~15 s vs ~13 s on
+a 12-word, 2-blank Ethereum search), not faster. The reason is architectural,
+not the kernel: the default path already offloads the real bottleneck — PBKDF2 —
+to the GPU and derives EC keys on the idle CPU cores, whereas `--gpu-secp` does
+PBKDF2 on the CPU and EC on the GPU. With the comb kernel the EC step is no
+longer a bottleneck on either path. A design that runs *both* PBKDF2 and the
+comb EC on the GPU (folding the comb kernel into the existing double-buffered
+GPU-PBKDF2 pipeline) would free all CPU cores for CKD/affine and should finally
+beat the default path; that is the next step. `--gpu-secp` is off by default.
 
 Seed-derivation estimates below use the ~19,000 seeds/sec hybrid rate:
 
@@ -536,6 +570,50 @@ A full 5-blank search is not practical on one Mac. Fixing 2-3 blanks with
 clues/guesses makes it fast; without enough fixed words, split disjoint
 `--start`/`--count` ranges across many machines (or use `run_forever.sh` with
 checkpointing).
+
+### Hardware needed for a 5-minute sweep
+
+The current 359,396,812,320-candidate masked search is:
+
+- 359.4B candidates to scan (checksum-valid after 1/256 for 24 words:
+  **1.404B seeds** to derive).
+- At the observed M5 hybrid rate **7.7 MH/s ≈ 30k seeds/sec**, it takes
+  **~13 hours**.
+- A 5-minute (300 s) sweep needs **~1.20B candidates/sec** and
+  **~4.68M PBKDF2 seeds/sec**, i.e. **~154x** this Mac.
+
+Per-seed cost is 2048 PBKDF2-HMAC-SHA512 iterations ≈ 4096 SHA-512
+compressions, so 4.68M seeds/s ≈ **19 GH/s of SHA-512 compression**. Published
+hashcat benchmarks (`mode 1700` raw SHA-512 and `mode 12100`
+PBKDF2-HMAC-SHA512) scaled to 2048 iterations give:
+
+| Hardware | SHA-512 (hashcat 1700) | Est. BIP-39 seeds/s | 359.4B sweep |
+|---|---:|---:|---:|
+| This Apple M5 (hybrid, measured) | — | ~30k | ~13 h |
+| 1× RTX 4090 (stock) | 7.48 GH/s | ~1.5M | ~15.5 min |
+| 1× RTX 5090 (stock) | 10.05 GH/s | ~2.0M | ~11.5 min |
+| 3× RTX 4090 | 22.4 GH/s | ~4.5M | **~5.2 min** |
+| 4× RTX 4090 | 29.9 GH/s | ~6.0M | **~3.9 min** |
+| 2× RTX 5090 | 20.1 GH/s | ~4.0M | ~5.9 min |
+| 3× RTX 5090 | 30.1 GH/s | ~6.0M | **~3.9 min** |
+
+The second bottleneck at that speed is address derivation for every
+checksum-valid seed: measured libsodium `crypto_sign_seed_keypair` is **58.1k
+keypairs/sec on one M5 core**; adding SLIP-0010 HMAC-SHA512 and base58 brings
+it to roughly 40k addresses/sec/core. So 4.68M addresses/sec needs roughly
+**120+ CPU cores** (e.g. a 128-core EPYC/Xeon host alongside the GPUs) unless
+the Solana address derivation is moved to a GPU kernel. The checksum scan
+itself is cheap: 1.2B candidates/s is ~10x the M5 GPU scan rate and well under
+one RTX 4090's SHA-256 rate.
+
+Practical 5-minute configurations:
+
+- **4× RTX 4090 + 128-core CPU host** (or 3× 5090 + 128 cores) — GPU and CPU
+  balanced at ~4-6M seeds/sec.
+- If you rent that by the hour, it is on the order of a few dollars per hour,
+  so the compute for a 5-minute run costs well under $1 plus setup.
+- All shards are independent and resumable, so `run_shards.sh` (above) is the
+  way to drive those GPUs/hosts in parallel.
 
 Notes:
 
