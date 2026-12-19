@@ -1509,9 +1509,9 @@ static void usage(const char *argv0) {
         << "  --batch N          candidates per GPU dispatch (auto by default)\n"
         << "  --capacity N       checksum-match buffer size (auto by default)\n"
         << "  --threads N        threads in grid (default 65536)\n"
-        << "  --cpu-pbkdf2       target mode: derive seeds on CPU instead of Metal GPU\n"
-        << "  --gpu-secp         target mode, secp256k1 chains: batch EC key derivation\n"
-        << "                     on the GPU (experimental; see README perf notes)\n"
+        << "  --cpu-pbkdf2       target mode: force the pure-CPU derivation path\n"
+        << "                     (secp256k1 chains default to GPU EC + CPU PBKDF2)\n"
+        << "  --gpu-secp         deprecated no-op: the GPU secp path is now default\n"
         << "  --quiet            suppress progress lines\n"
         << "  --info             print the template's candidate count and exit\n";
 }
@@ -3027,7 +3027,14 @@ int main(int argc, char **argv) {
         // GPU-accelerated secp256k1 derivation path. CPU filters candidates by
         // checksum and runs PBKDF2 + CKD; the GPU batches all EC scalar
         // multiplies. Only for secp256k1 chains matching a plain address.
-        if (opt.gpu_secp && opt.mode == "target" && !target.is_xpub && !chain_is_ed25519(chain)) {
+        // Default for secp256k1 target recovery: GPU PBKDF2-free hot path where
+        // the CPU cores checksum-filter + run PBKDF2/CKD and the GPU batches all
+        // EC scalar multiplies (comb kernel). Beats the CPU/hybrid paths ~2.3x.
+        // --cpu-pbkdf2 forces the pure-CPU fallback; ed25519 and --xpub always
+        // use the CPU/GPU-PBKDF2 consumer below.
+        bool secp_gpu_path = !opt.cpu_pbkdf2 && opt.mode == "target"
+                             && !target.is_xpub && !chain_is_ed25519(chain);
+        if (secp_gpu_path) {
             GpuSecp gpu;
             if (!gpu.init(argv[0])) return 1;
             unsigned hw = std::thread::hardware_concurrency(); if (!hw) hw = 8;

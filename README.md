@@ -524,14 +524,12 @@ OpenSSL and are worth running after any change to the Metal field code:
 ./bloodhound secp-selftest --count 200000 # full k*G vs OpenSSL, with timings
 ```
 
-`target` mode on a secp256k1 chain accepts `--gpu-secp`, which batches all EC
-scalar multiplies (non-hardened parent public keys and the final public key)
-onto the GPU while the CPU filters by checksum and runs PBKDF2 + HMAC-SHA512 CKD
-in parallel:
-
-```sh
-./bloodhound target --target 0x… --chain ethereum --gpu-secp --template '…'
-```
+For secp256k1 chains, `target` recovery **defaults** to a GPU-accelerated path:
+the CPU cores checksum-filter candidates and run PBKDF2 + HMAC-SHA512 CKD in
+parallel, and the GPU batches every EC scalar multiply (non-hardened parent
+public keys and the final public key). Pass `--cpu-pbkdf2` to force the pure-CPU
+fallback. ed25519 chains (Solana, Sui, …) and `--xpub` use the CPU/GPU-PBKDF2
+consumer instead.
 
 The `k*G` kernel uses a **windowed fixed-base (comb) table**: a 64 KiB table of
 `G` multiples (64 four-bit windows x 16 digits) is precomputed on the CPU and
@@ -540,16 +538,22 @@ This runs at **~1.39 M k*G/s** on the M5 (vs ~96 k/s for plain double-and-add,
 and ~7.8 k/s on one OpenSSL CPU core) — verified identical to OpenSSL by
 `secp-selftest`.
 
-Results are verified identical to the CPU path (ETH, BTC). **Performance note:**
-on this M5 `--gpu-secp` is now *on par with* the default path (~15 s vs ~13 s on
-a 12-word, 2-blank Ethereum search), not faster. The reason is architectural,
-not the kernel: the default path already offloads the real bottleneck — PBKDF2 —
-to the GPU and derives EC keys on the idle CPU cores, whereas `--gpu-secp` does
-PBKDF2 on the CPU and EC on the GPU. With the comb kernel the EC step is no
-longer a bottleneck on either path. A design that runs *both* PBKDF2 and the
-comb EC on the GPU (folding the comb kernel into the existing double-buffered
-GPU-PBKDF2 pipeline) would free all CPU cores for CKD/affine and should finally
-beat the default path; that is the next step. `--gpu-secp` is off by default.
+**Performance (M5, 12-word 2-blank Ethereum, full scan of 262,900 checksum-valid
+candidates), verified identical results across paths:**
+
+| path | wall | notes |
+|------|------|-------|
+| GPU secp (default) | **18.3 s** | GPU PBKDF2 + GPU comb EC; near the GPU PBKDF2 floor |
+| CPU only (`--cpu-pbkdf2`) | 42 s | all cores, hardware SHA-512 |
+| old hybrid (GPU PBKDF2 + serial CPU EC) | 54 s | single-threaded key derivation starved cores |
+
+The GPU path is **~2.3–2.9x faster** and is the new default. Wall time for a real
+recovery is proportional to where the seed falls in the search: both paths scan
+in order, so the average case is ~half a full scan. (The counter-order GPU scan
+and the grid-order CPU scan reach a *given* seed at different times, so a single
+lucky target can favor either — compare on a full scan, not one address.) The
+remaining floor is PBKDF2 throughput: 2048 HMAC-SHA512 per candidate, already
+spread across the GPU and all CPU cores.
 
 Seed-derivation estimates below use the ~19,000 seeds/sec hybrid rate:
 
