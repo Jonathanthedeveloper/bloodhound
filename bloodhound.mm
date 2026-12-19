@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <pthread.h>
 #include <sys/qos.h>
 #include <iomanip>
@@ -957,6 +958,65 @@ static bool xpub_canonical(const std::string &ext, std::string &canonical) {
     return true;
 }
 
+// Non-hardened BIP32 child derivation using a precomputed parent compressed
+// public key (so the EC point multiply can be batched elsewhere, e.g. on GPU).
+static bool bip32_ckd_pub(const unsigned char parent_key[32], const unsigned char parent_chain[32],
+                          uint32_t index, const unsigned char parent_cpub[33],
+                          unsigned char out_key[32], unsigned char out_chain[32]) {
+    unsigned char data[37];
+    memcpy(data, parent_cpub, 33);
+    data[33] = (unsigned char)(index >> 24);
+    data[34] = (unsigned char)(index >> 16);
+    data[35] = (unsigned char)(index >> 8);
+    data[36] = (unsigned char)index;
+    unsigned char I[64];
+    if (!HMAC(EVP_sha512(), parent_chain, 32, data, 37, I, nullptr)) return false;
+    EC_GROUP *group = secp_group();
+    if (!group) return false;
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *order = BN_new();
+    BIGNUM *il = BN_bin2bn(I, 32, nullptr);
+    BIGNUM *k = BN_bin2bn(parent_key, 32, nullptr);
+    bool ok = false;
+    if (ctx && order && il && k && EC_GROUP_get_order(group, order, ctx) == 1 &&
+        !BN_is_zero(il) && BN_cmp(il, order) < 0) {
+        if (BN_mod_add(k, k, il, order, ctx) == 1 && !BN_is_zero(k)) {
+            if (BN_bn2binpad(k, out_key, 32) == 32) {
+                memcpy(out_chain, I + 32, 32);
+                ok = true;
+            }
+        }
+    }
+    if (k) BN_free(k);
+    if (il) BN_free(il);
+    if (order) BN_free(order);
+    if (ctx) BN_CTX_free(ctx);
+    return ok;
+}
+
+// Convert a GPU Jacobian point (X,Y,Z, 32 big-endian bytes each) to affine
+// (X,Y). Returns false for the point at infinity (Z == 0).
+static bool jac_to_affine(const unsigned char jac[96], unsigned char outx[32], unsigned char outy[32]) {
+    BIGNUM *Z = BN_bin2bn(jac + 64, 32, nullptr);
+    if (!Z) return false;
+    if (BN_is_zero(Z)) { BN_free(Z); return false; }
+    static const char *PHEX = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F";
+    BIGNUM *p = nullptr; BN_hex2bn(&p, PHEX);
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *X = BN_bin2bn(jac, 32, nullptr), *Y = BN_bin2bn(jac + 32, 32, nullptr);
+    BIGNUM *zi = BN_new(), *zi2 = BN_new(), *zi3 = BN_new(), *ax = BN_new(), *ay = BN_new();
+    bool ok = false;
+    if (BN_mod_inverse(zi, Z, p, ctx) && BN_mod_sqr(zi2, zi, p, ctx) &&
+        BN_mod_mul(zi3, zi2, zi, p, ctx) && BN_mod_mul(ax, X, zi2, p, ctx) &&
+        BN_mod_mul(ay, Y, zi3, p, ctx)) {
+        BN_bn2binpad(ax, outx, 32); BN_bn2binpad(ay, outy, 32); ok = true;
+    }
+    BN_free(Z); BN_free(p); BN_free(X); BN_free(Y);
+    BN_free(zi); BN_free(zi2); BN_free(zi3); BN_free(ax); BN_free(ay);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
 struct TargetInfo {
     ChainKind chain = CHAIN_SOLANA;
     AddrType addr_type = ADDR_DEFAULT;
@@ -1098,67 +1158,22 @@ static std::string default_path_for(ChainKind c, AddrType at) {
     return buf;
 }
 
-static bool derive_chain(const unsigned char seed[64], ChainKind chain, AddrType addr_type,
-                         const std::vector<PathStep> &path, const std::string &path_str,
-                         DerivedResult &out, bool xpub_mode = false) {
-    out.path = path_str;
-    out.pub_len = 0;
-
-    // xpub matching: derive the BIP32 node at `path` and emit its compressed
-    // public key + chain code as the canonical string. secp256k1 chains only
-    // (SLIP-0010 Ed25519 has no public/extended-key derivation).
-    if (xpub_mode) {
-        if (chain_is_ed25519(chain)) return false;
-        unsigned char nkey[32], nchain[32];
-        if (!bip32_derive_node(seed, path, nkey, nchain)) return false;
-        unsigned char cpub[33]; size_t plen = 0;
-        if (!secp_pubkey(nkey, cpub, sizeof(cpub), plen, true) || plen != 33) return false;
-        out.pub_len = 33;
-        memcpy(out.pub, cpub, 33);
-        memcpy(out.priv, nkey, 32);
-        out.address = hex32(cpub, 33) + ":" + hex32(nchain, 32);
-        return true;
-    }
-
-    if (chain_is_ed25519(chain)) {
-        unsigned char pub[32];
-        if (!derive_solana_seed(seed, path, out.priv, pub)) return false;
-        out.pub_len = 32;
-        memcpy(out.pub, pub, 32);
-        if (chain == CHAIN_SOLANA) { out.address = base58_encode(pub, 32); return true; }
-        if (chain == CHAIN_STELLAR) { out.address = stellar_address(pub); return true; }
-        if (chain == CHAIN_NEAR) { out.address = hex32(pub, 32); return true; }
-        if (chain == CHAIN_SUI) {
-            uint8_t msg[33]; msg[0] = 0; memcpy(msg + 1, pub, 32);
-            uint8_t h[32];
-            if (!blake2b_256(msg, sizeof(msg), h)) return false;
-            out.address = "0x" + hex32(h, 32);
-            return true;
-        }
-        if (chain == CHAIN_APTOS) {
-            uint8_t msg[33]; memcpy(msg, pub, 32); msg[32] = 0;
-            uint8_t h[32];
-            if (!sha3_256(msg, sizeof(msg), h)) return false;
-            out.address = "0x" + hex32(h, 32);
-            return true;
-        }
-        return false;
-    }
-
-    if (!bip32_derive(seed, path, out.priv)) return false;
-
+// Derive a secp256k1 address from the affine public key (X,Y, 32 bytes each,
+// big-endian). Shared by the CPU path and the GPU-batched path so both produce
+// identical results. Fills out.address, out.pub, out.pub_len.
+static bool secp_address_from_pub(ChainKind chain, AddrType addr_type,
+                                  const uint8_t X[32], const uint8_t Y[32],
+                                  DerivedResult &out) {
     if (chain == CHAIN_ETHEREUM || chain == CHAIN_TRON) {
-        size_t plen = 0;
-        if (!secp_pubkey(out.priv, out.pub, sizeof(out.pub), plen, false) || plen != 65) return false;
-        out.pub_len = plen;
+        out.pub[0] = 0x04;
+        memcpy(out.pub + 1, X, 32);
+        memcpy(out.pub + 33, Y, 32);
+        out.pub_len = 65;
         uint8_t hash[32];
         if (!keccak256(out.pub + 1, 64, hash)) return false;
         uint8_t addr[20];
         memcpy(addr, hash + 12, 20);
-        if (chain == CHAIN_ETHEREUM) {
-            out.address = "0x" + hex32(addr, 20);
-            return true;
-        }
+        if (chain == CHAIN_ETHEREUM) { out.address = "0x" + hex32(addr, 20); return true; }
         uint8_t payload[21];
         payload[0] = 0x41;
         memcpy(payload + 1, addr, 20);
@@ -1166,10 +1181,10 @@ static bool derive_chain(const unsigned char seed[64], ChainKind chain, AddrType
         return true;
     }
 
-    size_t plen = 0;
     uint8_t cpub[33];
-    if (!secp_pubkey(out.priv, cpub, sizeof(cpub), plen, true) || plen != 33) return false;
-    out.pub_len = plen;
+    cpub[0] = (uint8_t)(0x02 | (Y[31] & 1));
+    memcpy(cpub + 1, X, 32);
+    out.pub_len = 33;
     memcpy(out.pub, cpub, 33);
     uint8_t h160[20];
     if (!hash160(cpub, 33, h160)) return false;
@@ -1223,11 +1238,61 @@ static bool derive_chain(const unsigned char seed[64], ChainKind chain, AddrType
     }
 
     const char *hrp = chain_hrp(chain);
-    if (hrp[0]) {
-        out.address = bech32_encode_20(hrp, h160);
+    if (hrp[0]) { out.address = bech32_encode_20(hrp, h160); return true; }
+    return false;
+}
+
+static bool derive_chain(const unsigned char seed[64], ChainKind chain, AddrType addr_type,
+                         const std::vector<PathStep> &path, const std::string &path_str,
+                         DerivedResult &out, bool xpub_mode = false) {
+    out.path = path_str;
+    out.pub_len = 0;
+
+    // xpub matching: derive the BIP32 node at `path` and emit its compressed
+    // public key + chain code as the canonical string. secp256k1 chains only
+    // (SLIP-0010 Ed25519 has no public/extended-key derivation).
+    if (xpub_mode) {
+        if (chain_is_ed25519(chain)) return false;
+        unsigned char nkey[32], nchain[32];
+        if (!bip32_derive_node(seed, path, nkey, nchain)) return false;
+        unsigned char cpub[33]; size_t plen = 0;
+        if (!secp_pubkey(nkey, cpub, sizeof(cpub), plen, true) || plen != 33) return false;
+        out.pub_len = 33;
+        memcpy(out.pub, cpub, 33);
+        memcpy(out.priv, nkey, 32);
+        out.address = hex32(cpub, 33) + ":" + hex32(nchain, 32);
         return true;
     }
-    return false;
+
+    if (chain_is_ed25519(chain)) {
+        unsigned char pub[32];
+        if (!derive_solana_seed(seed, path, out.priv, pub)) return false;
+        out.pub_len = 32;
+        memcpy(out.pub, pub, 32);
+        if (chain == CHAIN_SOLANA) { out.address = base58_encode(pub, 32); return true; }
+        if (chain == CHAIN_STELLAR) { out.address = stellar_address(pub); return true; }
+        if (chain == CHAIN_NEAR) { out.address = hex32(pub, 32); return true; }
+        if (chain == CHAIN_SUI) {
+            uint8_t msg[33]; msg[0] = 0; memcpy(msg + 1, pub, 32);
+            uint8_t h[32];
+            if (!blake2b_256(msg, sizeof(msg), h)) return false;
+            out.address = "0x" + hex32(h, 32);
+            return true;
+        }
+        if (chain == CHAIN_APTOS) {
+            uint8_t msg[33]; memcpy(msg, pub, 32); msg[32] = 0;
+            uint8_t h[32];
+            if (!sha3_256(msg, sizeof(msg), h)) return false;
+            out.address = "0x" + hex32(h, 32);
+            return true;
+        }
+        return false;
+    }
+
+    if (!bip32_derive(seed, path, out.priv)) return false;
+    unsigned char upub[65]; size_t plen = 0;
+    if (!secp_pubkey(out.priv, upub, sizeof(upub), plen, false) || plen != 65) return false;
+    return secp_address_from_pub(chain, addr_type, upub + 1, upub + 33, out);
 }
 
 // Build the entropy block + fixed checksum bits from a 12- or 24-word index
@@ -1320,10 +1385,9 @@ struct SolverConfig {
     std::vector<uint16_t> cand_words; // concatenated candidate word-index lists
 };
 
-// Reconstruct phrase without allocation-heavy parsing.
-static void phrase_into(uint64_t ctr, const SolverConfig &cfg, std::string &out) {
-    int idx[24];
-    memcpy(idx, cfg.base_idx, sizeof(idx));
+// Decode a counter value into the 12/24 word indices for the template.
+static void fill_idx(uint64_t ctr, const SolverConfig &cfg, int idx[24]) {
+    memcpy(idx, cfg.base_idx, sizeof(int) * 24);
     for (int g = 0; g < cfg.nvar; ++g) {
         uint32_t v;
         if (cfg.use_cand) {
@@ -1334,6 +1398,12 @@ static void phrase_into(uint64_t ctr, const SolverConfig &cfg, std::string &out)
         }
         idx[cfg.pos_for_field[g]] = (int)v;
     }
+}
+
+// Reconstruct phrase without allocation-heavy parsing.
+static void phrase_into(uint64_t ctr, const SolverConfig &cfg, std::string &out) {
+    int idx[24];
+    fill_idx(ctr, cfg, idx);
     out.clear();
     for (int i = 0; i < cfg.nwords; ++i) {
         if (i) out.push_back(' ');
@@ -1399,6 +1469,7 @@ struct Options {
     std::string bag;    // anagram mode: pool of words to permute over the blanks
     std::string xpub;   // target: match against an account extended public key
     uint32_t gap = 0;   // target: also try address indices 0..gap (last path element)
+    bool gpu_secp = false; // target: derive secp256k1 keys on the GPU (batched EC)
 };
 
 static void usage(const char *argv0) {
@@ -1438,6 +1509,8 @@ static void usage(const char *argv0) {
         << "  --capacity N       checksum-match buffer size (auto by default)\n"
         << "  --threads N        threads in grid (default 65536)\n"
         << "  --cpu-pbkdf2       target mode: derive seeds on CPU instead of Metal GPU\n"
+        << "  --gpu-secp         target mode, secp256k1 chains: batch EC key derivation\n"
+        << "                     on the GPU (experimental; see README perf notes)\n"
         << "  --quiet            suppress progress lines\n";
 }
 
@@ -2312,6 +2385,128 @@ static bool run_secp_selftest(const std::string &exe, int n) {
     }
 }
 
+// Split [0,n) across `nthreads` and run body(begin,end) on each range.
+static void parallel_for(size_t n, unsigned nthreads,
+                         const std::function<void(size_t, size_t)> &body) {
+    if (nthreads <= 1 || n < 2048) { body(0, n); return; }
+    std::vector<std::thread> ts;
+    size_t chunk = (n + nthreads - 1) / nthreads;
+    for (unsigned t = 0; t < nthreads; ++t) {
+        size_t a = (size_t)t * chunk, b = std::min(n, a + chunk);
+        if (a >= b) break;
+        ts.emplace_back([&body, a, b] { body(a, b); });
+    }
+    for (auto &t : ts) t.join();
+}
+
+// GPU batched secp256k1 k*G: a reusable Metal context that maps N private keys
+// (32 big-endian bytes each) to N Jacobian points (96 bytes each).
+struct GpuSecp {
+    id<MTLDevice> device = nil;
+    id<MTLComputePipelineState> pso = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLBuffer> sbuf = nil, obuf = nil, cbuf = nil;
+    size_t cap = 0;
+    NSUInteger tg = 256;
+
+    bool init(const std::string &exe) {
+        device = MTLCreateSystemDefaultDevice();
+        if (!device) { std::cerr << "No Metal device\n"; return false; }
+        id<MTLLibrary> lib = load_secp_library(device, exe);
+        if (!lib) return false;
+        id<MTLFunction> fn = [lib newFunctionWithName:@"secp_pub_kernel"];
+        if (!fn) { std::cerr << "secp_pub_kernel not found\n"; return false; }
+        NSError *err = nil;
+        pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) { std::cerr << "secp pipeline error\n"; return false; }
+        queue = [device newCommandQueue];
+        tg = std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup);
+        cbuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        return true;
+    }
+    void ensure(size_t n) {
+        if (n <= cap) return;
+        cap = n;
+        sbuf = [device newBufferWithLength:cap * 32 options:MTLResourceStorageModeShared];
+        obuf = [device newBufferWithLength:cap * 96 options:MTLResourceStorageModeShared];
+    }
+    bool scalarmult(const unsigned char *privs, size_t n, unsigned char *jac_out) {
+        ensure(n);
+        memcpy([sbuf contents], privs, n * 32);
+        uint32_t cnt = (uint32_t)n;
+        memcpy([cbuf contents], &cnt, sizeof(cnt));
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:sbuf offset:0 atIndex:0];
+        [enc setBuffer:obuf offset:0 atIndex:1];
+        [enc setBuffer:cbuf offset:0 atIndex:2];
+        NSUInteger ng = (n + tg - 1) / tg;
+        [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) return false;
+        memcpy(jac_out, [obuf contents], n * 96);
+        return true;
+    }
+};
+
+// Batched secp256k1 address derivation for a chunk of `n` seeds along one path.
+// BIP32 CKD (HMAC-SHA512) and affine conversion run on the CPU in parallel; all
+// EC scalar multiplies (non-hardened parent pubkeys + final pubkey) are batched
+// onto the GPU. Fills out_addr[i] with each candidate's address ("" on failure).
+static bool gpu_secp_addresses(GpuSecp &gpu, const unsigned char *seeds, size_t n,
+                               const std::vector<PathStep> &path, ChainKind chain,
+                               AddrType addr_type, unsigned nthreads,
+                               std::vector<std::string> &out_addr) {
+    std::vector<unsigned char> priv(n * 32), cc(n * 32), jac(n * 96);
+    std::vector<uint8_t> okv(n, 1);
+    parallel_for(n, nthreads, [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i)
+            if (!bip32_master(seeds + i * 64, &priv[i * 32], &cc[i * 32])) okv[i] = 0;
+    });
+    for (const auto &step : path) {
+        if (step.hardened) {
+            parallel_for(n, nthreads, [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; ++i) {
+                    if (!okv[i]) continue;
+                    unsigned char nk[32], nch[32];
+                    if (!bip32_ckd(&priv[i * 32], &cc[i * 32], step.index, true, nk, nch)) { okv[i] = 0; continue; }
+                    memcpy(&priv[i * 32], nk, 32); memcpy(&cc[i * 32], nch, 32);
+                }
+            });
+        } else {
+            if (!gpu.scalarmult(priv.data(), n, jac.data())) return false;
+            parallel_for(n, nthreads, [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; ++i) {
+                    if (!okv[i]) continue;
+                    unsigned char X[32], Y[32];
+                    if (!jac_to_affine(&jac[i * 96], X, Y)) { okv[i] = 0; continue; }
+                    unsigned char cpub[33];
+                    cpub[0] = (unsigned char)(0x02 | (Y[31] & 1));
+                    memcpy(cpub + 1, X, 32);
+                    unsigned char nk[32], nch[32];
+                    if (!bip32_ckd_pub(&priv[i * 32], &cc[i * 32], step.index, cpub, nk, nch)) { okv[i] = 0; continue; }
+                    memcpy(&priv[i * 32], nk, 32); memcpy(&cc[i * 32], nch, 32);
+                }
+            });
+        }
+    }
+    if (!gpu.scalarmult(priv.data(), n, jac.data())) return false;
+    out_addr.assign(n, std::string());
+    parallel_for(n, nthreads, [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i) {
+            if (!okv[i]) continue;
+            unsigned char X[32], Y[32];
+            if (!jac_to_affine(&jac[i * 96], X, Y)) continue;
+            DerivedResult d;
+            if (secp_address_from_pub(chain, addr_type, X, Y, d)) out_addr[i] = d.address;
+        }
+    });
+    return true;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (!load_wordlist(argv[0])) return 1;
@@ -2377,6 +2572,7 @@ int main(int argc, char **argv) {
             else if (a == "--capacity") opt.capacity = need_u64("--capacity");
             else if (a == "--threads") opt.grid_threads = (uint32_t)need_u64("--threads");
             else if (a == "--cpu-pbkdf2") opt.cpu_pbkdf2 = true;
+            else if (a == "--gpu-secp") opt.gpu_secp = true;
             else if (a == "--forever" || a == "--infinite") opt.forever = true;
             else if (a == "--quiet") opt.quiet = true;
             else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
@@ -2783,6 +2979,98 @@ int main(int argc, char **argv) {
         uint64_t max_count = total_space - opt.start;
         uint64_t count = opt.have_count ? std::min(opt.count, max_count) : max_count;
         if (count == 0) { std::cerr << "Nothing to scan\n"; return 2; }
+
+        // GPU-accelerated secp256k1 derivation path. CPU filters candidates by
+        // checksum and runs PBKDF2 + CKD; the GPU batches all EC scalar
+        // multiplies. Only for secp256k1 chains matching a plain address.
+        if (opt.gpu_secp && opt.mode == "target" && !target.is_xpub && !chain_is_ed25519(chain)) {
+            GpuSecp gpu;
+            if (!gpu.init(argv[0])) return 1;
+            unsigned hw = std::thread::hardware_concurrency(); if (!hw) hw = 8;
+            const size_t CHUNK = 16384;
+            int nwords = cfg.nwords;
+            std::vector<unsigned char> seeds; seeds.reserve(CHUNK * 64);
+            std::vector<uint64_t> ctrs; ctrs.reserve(CHUNK);
+            bool found = false;
+            std::string found_phrase; DerivedResult found_d; size_t found_path = 0;
+            auto t_begin = std::chrono::steady_clock::now();
+            uint64_t cs_matches = 0;
+            bool gpu_fail = false;
+            auto flush = [&]() {
+                size_t cnt = ctrs.size();
+                if (!cnt || found) { seeds.clear(); ctrs.clear(); return; }
+                for (size_t p = 0; p < paths.size() && !found; ++p) {
+                    std::vector<std::string> addr;
+                    if (!gpu_secp_addresses(gpu, seeds.data(), cnt, paths[p], chain, addr_type, hw, addr)) {
+                        gpu_fail = true; return;
+                    }
+                    for (size_t i = 0; i < cnt; ++i) {
+                        if (!addr[i].empty() && addr[i] == target.canonical) {
+                            unsigned char sd[64]; memcpy(sd, seeds.data() + i * 64, 64);
+                            DerivedResult d;
+                            derive_chain(sd, chain, addr_type, paths[p], path_strs[p], d);
+                            found = true; found_d = d; found_path = p;
+                            phrase_into(ctrs[i], cfg, found_phrase);
+                            break;
+                        }
+                    }
+                }
+                seeds.clear(); ctrs.clear();
+            };
+            if (!opt.quiet) {
+                std::cerr << "mode=target(gpu-secp) chain=" << chain_name(chain)
+                          << " unknowns=" << cfg.nvar << " search_space=" << count
+                          << " device=" << [[gpu.device name] UTF8String] << "\n";
+            }
+            // Each window of counters yields ~CHUNK checksum-valid phrases.
+            uint64_t cs_denom = 1ull << cfg.cs_bits;
+            uint64_t window = CHUNK * cs_denom;
+            for (uint64_t base = 0; base < count && !found && !gpu_fail; base += window) {
+                uint64_t wcount = std::min<uint64_t>(window, count - base);
+                // Generate seeds in parallel: checksum filter + PBKDF2 per thread.
+                std::vector<std::vector<unsigned char>> tseed(hw);
+                std::vector<std::vector<uint64_t>> tctr(hw);
+                std::vector<std::thread> gens;
+                size_t per = (size_t)((wcount + hw - 1) / hw);
+                for (unsigned t = 0; t < hw; ++t) {
+                    size_t a = (size_t)t * per, bnd = std::min<size_t>((size_t)wcount, a + per);
+                    if (a >= bnd) break;
+                    gens.emplace_back([&, t, a, bnd]() {
+                        std::string ph; ph.reserve(200);
+                        unsigned char sd[64];
+                        int idx[24];
+                        for (size_t j = a; j < bnd; ++j) {
+                            uint64_t ctr = opt.start + base + j;
+                            fill_idx(ctr, cfg, idx);
+                            if (!checksum_valid_idx(idx, nwords)) continue;
+                            ph.clear();
+                            for (int i = 0; i < nwords; ++i) { if (i) ph.push_back(' '); ph += g_words[idx[i]]; }
+                            if (!mnemonic_to_seed(ph, sd)) continue;
+                            tseed[t].insert(tseed[t].end(), sd, sd + 64);
+                            tctr[t].push_back(ctr);
+                        }
+                    });
+                }
+                for (auto &g : gens) g.join();
+                seeds.clear(); ctrs.clear();
+                for (unsigned t = 0; t < hw; ++t) {
+                    seeds.insert(seeds.end(), tseed[t].begin(), tseed[t].end());
+                    ctrs.insert(ctrs.end(), tctr[t].begin(), tctr[t].end());
+                }
+                cs_matches += ctrs.size();
+                flush();
+                if (opt.seconds > 0) {
+                    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+                    if (el >= opt.seconds) break;
+                }
+            }
+            if (gpu_fail) { std::cerr << "GPU secp derivation failed\n"; return 1; }
+            if (found) { print_found(found_phrase, chain, addr_type, found_d.path, found_d); return 0; }
+            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+            std::cerr << "No match in scanned range. scanned=" << count
+                      << " checksum_matches=" << cs_matches << " elapsed=" << el << "s\n";
+            return 1;
+        }
 
         // Defaults. Keep dispatches short enough for macOS GPU watchdog and
         // buffer expected matches comfortably.

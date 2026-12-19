@@ -500,9 +500,22 @@ OpenSSL and are worth running after any change to the Metal field code:
 ./bloodhound secp-selftest --count 200000 # full k*G vs OpenSSL, with timings
 ```
 
-Wiring this into the `target`/`anagram` derivation hot path (so secp chains
-derive on the GPU) is the next step; today those chains still derive keys on the
-CPU.
+`target` mode on a secp256k1 chain accepts `--gpu-secp`, which batches all EC
+scalar multiplies (non-hardened parent public keys and the final public key)
+onto the GPU while the CPU filters by checksum and runs PBKDF2 + HMAC-SHA512 CKD
+in parallel:
+
+```sh
+./bloodhound target --target 0x… --chain ethereum --gpu-secp --template '…'
+```
+
+Results are verified identical to the CPU path. **Performance caveat:** on this
+M5 the 10 CPU cores (with hardware SHA) are very fast, and the current kernel
+uses plain double-and-add with no CPU/GPU overlap, so `--gpu-secp` currently
+*matches* rather than beats the CPU path (~20 s vs ~15 s on a 12-word, 2-blank
+Ethereum search). Making it a clear win needs a windowed fixed-base `k*G` table
+(~3–4x fewer point ops) and double-buffered CPU/GPU overlap; both are planned.
+It is off by default.
 
 Seed-derivation estimates below use the ~19,000 seeds/sec hybrid rate:
 
