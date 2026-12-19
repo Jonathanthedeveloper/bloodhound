@@ -1,0 +1,13 @@
+# Build output (compiled by ./build.sh)
+/bloodhound
+*.o
+*.dSYM/
+
+# Long-run search state (checkpoints and logs written by run_forever.sh)
+/brute/
+/brute-*/
+run.log
+checkpoint
+
+# macOS
+.DS_Store

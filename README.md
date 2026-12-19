@@ -1,0 +1,433 @@
+# Bloodhound — multi-chain BIP-39 recovery tool
+
+Bloodhound is a reusable 12-word and 24-word BIP-39 solver with a Metal GPU checksum scanner,
+hybrid GPU+CPU PBKDF2 seed derivation, and a multi-chain address matcher. No phrase or
+missing positions are hardcoded: pass any template with `?` where words are
+unknown.
+
+## Supported chains
+
+The chain is auto-detected from the target address. Supported chains and their
+default derivation paths:
+
+| Chain | Address format | Default path | Curve |
+|---|---|---|---|
+| Solana | Base58 (`HAgk1...`) | `m/44'/501'/0'/0'` | Ed25519 (SLIP-0010) |
+| Ethereum / any EVM | `0x` + 40 hex | `m/44'/60'/0'/0/0` | secp256k1 (BIP32) |
+| Bitcoin | `bc1...` / `1...` / `3...` | `m/84'\|49'\|44'/0'/0'/0/0` | secp256k1 |
+| Litecoin | `ltc1...` / `L...` / `M...` | `m/84'\|49'\|44'/2'/0'/0/0` | secp256k1 |
+| Dogecoin | `D...` | `m/44'/3'/0'/0/0` | secp256k1 |
+| Tron | `T...` | `m/44'/195'/0'/0/0` | secp256k1 |
+| Bitcoin Cash | `bitcoincash:q...` / `1...` | `m/44'/145'/0'/0/0` | secp256k1 |
+| Cosmos | `cosmos1...` | `m/44'/118'/0'/0/0` | secp256k1 |
+| Osmosis | `osmo1...` | `m/44'/118'/0'/0/0` | secp256k1 |
+| Akash | `akash1...` | `m/44'/118'/0'/0/0` | secp256k1 |
+| Celestia | `celestia1...` | `m/44'/118'/0'/0/0` | secp256k1 |
+| Neutron | `neutron1...` | `m/44'/118'/0'/0/0` | secp256k1 |
+| Kava | `kava1...` | `m/44'/459'/0'/0/0` | secp256k1 |
+| Terra | `terra1...` | `m/44'/330'/0'/0/0` | secp256k1 |
+| Secret (SCRT) | `secret1...` | `m/44'/529'/0'/0/0` | secp256k1 |
+| Crypto.org | `cro1...` | `m/44'/394'/0'/0/0` | secp256k1 |
+| BNB Beacon Chain | `bnb1...` | `m/44'/714'/0'/0/0` | secp256k1 |
+| Ripple (XRP) | `r...` | `m/44'/144'/0'/0/0` | secp256k1 |
+| Stellar (XLM) | `G...` | `m/44'/148'/0'` | Ed25519 (SLIP-0010) |
+| Sui | `0x` + 64 hex | `m/44'/784'/0'/0'/0'` | Ed25519 (SLIP-0010) |
+| Aptos | `0x` + 64 hex | `m/44'/637'/0'/0'/0'` | Ed25519 (SLIP-0010) |
+| NEAR | 64 hex (implicit account) | `m/44'/397'/0'` | Ed25519 (SLIP-0010) |
+
+EVM chains (Ethereum, BNB Smart Chain, Polygon, Arbitrum, Optimism, Base, etc.)
+share the `0x...` address and derivation path.
+
+## How templates and counters work
+
+- **12 words**: 128-bit entropy + 4-bit checksum.
+- **24 words**: 256-bit entropy + 8-bit checksum.
+- A template is 12 or 24 space-separated tokens. Each token is one of:
+  - a fixed BIP-39 word (e.g. `pottery`);
+  - `?`, `_`, or `*` — a blank over all 2048 words;
+  - a **glob mask** where `*` matches any run of characters and `?` matches
+    exactly one: `str*` (prefix), `*er` (suffix), `c*t`, `c??t` (e.g. `str*` ->
+    strategy, street, strike, strong, struggle, ...);
+  - a **regex mask** `re:<pattern>`, full-matched against each wordlist entry
+    (e.g. `re:^pa.k$` -> park);
+  - a **fuzzy mask** `~word` (BIP-39 words within edit distance 1) or `~~word`
+    (within edit distance 2), for a word you think you misremembered;
+  - `[a|b|c]` — a **list mask**: a blank restricted to just those words
+    (`,` may be used instead of `|`).
+- Up to 5 blanks per template (masked or not).
+- An unmasked blank has 2048 possibilities; a masked blank has only as many as
+  its mask allows. The total candidate count is the **product of the blank
+  sizes**, so masks shrink the search dramatically: five unmasked blanks is
+  `2048^5 ≈ 2^55`, but five blanks each narrowed to 8 candidates is only
+  `8^5 = 32,768`. Use masks to turn clues ("word 2 starts with `ca`", "word 9
+  is one of these") into tractable searches.
+- `--start` and `--count` address this candidate counter (`--start 0` is the
+  first candidate; the leftmost blank changes fastest). With masks the counter
+  is mixed-radix over the blank sizes; without masks it is the original
+  `2^(11*B)` space (quoting the template with no masks behaves exactly as before).
+- Only roughly `1/16` (12-word) or `1/256` (24-word) of candidates pass the
+  BIP-39 checksum. `scan` prints those; `target` additionally derives seeds,
+  keys, and addresses from them.
+
+Mask examples:
+
+```sh
+# Word 2 starts with "ca", word 5 starts with "pa" (2 blanks, tiny space)
+./bloodhound target --target <ADDRESS> \
+  --template 'easy fa* knock arctic ey* magnet fatigue various evolve calm inflict give'
+
+# Word 2 is one of a known short list
+./bloodhound target --target <ADDRESS> \
+  --template 'easy [fashion|fabric|face] knock arctic eye magnet fatigue various evolve calm inflict give'
+```
+
+## Build
+
+```sh
+./build.sh
+```
+
+Requires Xcode command-line tools, Homebrew `openssl@3` and `libsodium`.
+The Metal kernel is compiled at runtime from `sha256_scan.metal`.
+
+Run `./bloodhound --help` for the built-in summary.
+
+---
+
+## `target` — match an address from a phrase template
+
+```sh
+./bloodhound target \
+  --target <ADDRESS> \
+  --template '<12 or 24 tokens, ? for each unknown word>'
+```
+
+On a match, it prints the full phrase, chain, address type (if applicable),
+derivation path, matched address, and key material (`pubhex`, `privhex`, and
+`privkey(base58)` for Solana, `privkey(StrKey)` for Stellar, or WIF for
+secp256k1 chains), then exits `0`.
+
+In target mode, checksum-valid candidates are split, by a shared work-stealing
+cursor, between the Metal PBKDF2-HMAC-SHA512 kernel (double-buffered) and CPU
+worker threads that derive PBKDF2 seeds directly using the CPU's hardware
+SHA-512. Both devices run at once and the split self-balances to whichever is
+faster. Pass `--cpu-pbkdf2` to force the CPU-only path (useful for comparison or
+fallback).
+
+### Examples
+
+```sh
+# Solana (auto-detected)
+./bloodhound target \
+  --target 3t1R8Bp8aZKq3oG2zjx7eqJxTaakAkR9LuDuu6wWMRux \
+  --template 'easy ? knock arctic ? magnet fatigue various evolve calm inflict give'
+
+# Ethereum
+./bloodhound target --target 0x9858EfFD232B4033E47d90003D41EC34EcaEda94 \
+  --template 'abandon abandon abandon abandon ? abandon abandon abandon abandon abandon abandon about'
+
+# Bitcoin native segwit
+./bloodhound target --target bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu \
+  --template 'abandon abandon abandon abandon ? abandon abandon abandon abandon abandon abandon about'
+
+# Cosmos
+./bloodhound target --target cosmos19rl4cm2hmr8afy4kldpxz3fka4jguq0auqdal4 \
+  --template 'abandon abandon abandon abandon ? abandon abandon abandon abandon abandon abandon about'
+
+# Force CPU PBKDF2 instead of Metal
+./bloodhound target --target <ADDRESS> --template '...' --cpu-pbkdf2
+```
+
+Exit status: `0` match found; `1` no match in the scanned range (or invalid
+template/checksum when all words are fixed); `2` bad arguments.
+
+### Overrides
+
+```sh
+--chain NAME           force the chain (see --help for names)
+--address-type T       bitcoin/litecoin: p2pkh | p2wpkh | p2sh-p2wpkh
+                       bitcoin-cash: cashaddr | legacy (alias for p2pkh)
+--path PATH            alternate derivation path (repeatable; match any)
+```
+
+Also accepted: `bech32` / `segwit` / `native-segwit` for `p2wpkh`;
+`p2sh` / `nested-segwit` / `bip49` for `p2sh-p2wpkh`; `legacy` for `p2pkh`.
+
+Sui and Aptos both encode as `0x` + 64 hex, so disambiguate them:
+
+```sh
+./bloodhound target \
+  --target 0x5e93a736d04fbb25737aa40bee40171ef79f65fae833749e3c089fe7cc2161f1 \
+  --chain sui \
+  --template '...'
+```
+
+Bitcoin Cash legacy addresses (`1...`) collide with Bitcoin, so use:
+
+```sh
+./bloodhound target --target 1mW6fDEMjKrDHvLvoEsaeLxSCzZBf3Bfg \
+  --chain bitcoin-cash --address-type legacy --template '...'
+```
+
+Each word fixed in the template reduces the search by `2048x`. With 2 blanks
+left the search finishes in seconds; with 3 blanks it takes minutes to hours.
+
+---
+
+## `scan` — list checksum-valid phrases matching a template
+
+`scan` uses only the Metal checksum scanner and does not derive keys or check
+any address. It prints every checksum-valid completion:
+
+```sh
+./bloodhound scan \
+  --template 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon ?' \
+  --start 0 --count 2048 --limit 10
+```
+
+Output line format:
+
+```text
+match[0] ctr=3 abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about
+```
+
+- `--limit N` stops after `N` printed phrases (default 10).
+- `--count N` limits how many candidates are scanned.
+- `--seconds S` stops after `S` seconds.
+- `--start N` begins at candidate counter `N`.
+
+Save just the phrases from a 2-blank scan (about 262,144 valid 12-word
+phrases from 4,194,304 candidates):
+
+```sh
+./bloodhound scan \
+  --template 'word1 ? word3 word4 ? word6 word7 word8 word9 word10 word11 word12' \
+  --count 4194304 --limit 300000 --quiet \
+  | sed -E 's/^match\[[0-9]+\] ctr=[0-9]+ //' > valid_completions.txt
+```
+
+With `--quiet`, progress lines are suppressed (scan matches still print to
+stdout).
+
+---
+
+## `generate` — brute-force checksum-valid BIP-39 phrases
+
+`generate` enumerates entropy counters and emits checksum-valid 12- or 24-word
+BIP-39 phrases. It does not use a template.
+
+```sh
+# 12-word phrases
+./bloodhound generate --words 12 --count 10
+
+# 24-word phrases
+./bloodhound generate --words 24 --count 10
+
+# Start at a specific entropy counter
+./bloodhound generate --words 24 --start 0 --count 100
+
+# Write only phrases to a file (stats go to stderr, or suppress with --quiet)
+./bloodhound generate --words 12 --start 0 --count 100000 --quiet > phrases12.txt
+```
+
+Example output:
+
+```text
+abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about
+abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon actual
+abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon age
+```
+
+Default `--count` is 10. `--limit N` also caps the number of printed phrases,
+`--seconds S` caps runtime, and `--quiet` suppresses the summary statistics
+line on stderr.
+
+### Run forever
+
+Pass `--forever` (alias `--infinite`) to keep generating until you stop it with
+Ctrl-C, a write error, or an explicit `--seconds S`:
+
+```sh
+./bloodhound generate --words 12 --forever > phrases12.txt
+./bloodhound generate --words 24 --start 0 --forever > phrases24.txt
+./bloodhound generate --words 12 --forever --seconds 3600 --quiet > phrases12.txt
+```
+
+- `--forever` ignores `--count` and `--limit`; the counter wraps modulo 2^64
+  after the maximum value.
+- Unless `--quiet` is set, progress statistics (`generated`, `rate`,
+  `last_ctr`) are written to stderr every ~5 seconds.
+- If stdout closes (for example `| head -n 10`) or the disk fills up, writes
+  fail and the solver exits with status 1 rather than spinning silently.
+- Output volume is roughly 100 bytes per 12-word phrase; at around 1M
+  phrases/s that is ~100 MB/s (~350 GB/hour), so redirect to a file or pipe it
+  somewhere with enough space.
+
+`generate` is deterministic from the entropy counter (the counter occupies the
+low 64 bits of the entropy); it is for reproducible enumeration and recovery,
+not cryptographic wallet generation. For a new real wallet, use a secure wallet
+or CSPRNG.
+
+---
+
+## `check` and `derive` — inspect a complete phrase
+
+```sh
+./bloodhound check  --phrase "<12 or 24 words>"
+./bloodhound derive --phrase "<12 or 24 words>"
+./bloodhound derive --phrase "<12 or 24 words>" --chain ethereum
+./bloodhound derive --phrase "<12 or 24 words>" --chain bitcoin --address-type p2pkh
+./bloodhound derive --phrase "<12 or 24 words>" --chain litecoin --address-type p2wpkh
+./bloodhound derive --phrase "<12 or 24 words>" --chain bitcoin-cash --address-type legacy
+./bloodhound derive --phrase "<12 or 24 words>" --chain solana --path "m/44'/501'/1'/0'"
+```
+
+- `check` prints word count and checksum validity (exit `1` if invalid).
+- `derive` validates the phrase, then prints chain, address type (if relevant),
+  path, address, `pubhex`, private key in a chain-appropriate format if
+  supported (`privkey(base58)`, `privkey(StrKey)`, or `privkey(WIF)`), and
+  `privhex`.
+- Without `--target`, `--chain` defaults to Solana and `--path` defaults to the
+  chain-specific path shown in the table above.
+
+Example output:
+
+```text
+words: 12 checksum: VALID (got 0x3, expected 0x3)
+chain:  solana
+path:   m/44'/501'/0'/0'
+address: HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk
+pubhex: f036276246a75b9de3349ed42b15e232f6518fc20f5fcd4f1d64e81f9bd258f7
+privkey(base58): 4m6wvvyb9xdht29bJUwmLgB7r7J3mwEPV4AzHKC4Kg2p
+privhex: 37df573b3ac4ad5b522e064e25b63ea16bcbe79d449e81a0268d1047948bb445
+```
+
+---
+
+## Long-running / resumable target search
+
+```sh
+./run_forever.sh <ADDRESS> '<12 or 24-word template with ?>' [START] [END] [CHUNK] [OUTDIR]
+```
+
+Defaults:
+
+- `START = 0` (or the saved checkpoint if one exists)
+- `END = 1 << (11 * number_of_blanks)`
+- `CHUNK = 68719476736` (`2^36`, capped to the remaining range)
+- `OUTDIR = ./brute`
+
+The script `caffeinate`s the solver, runs each `CHUNK` in a separate `./bloodhound
+target` invocation, appends output to `$OUTDIR/run.log`, and writes the next
+counter to `$OUTDIR/checkpoint` after every completed chunk. Re-run the same
+command after interruption to resume from the checkpoint. It exits `0` when a
+match is found, `1` if `END` is reached with no match, and `3` if a chunk ends
+without a clean no-match result (checkpoint is not advanced).
+
+Chain is auto-detected. For Sui/Aptos or other overrides, pass extra flags
+through `SOLVER_ARGS`:
+
+```sh
+SOLVER_ARGS='--chain sui' \
+  ./run_forever.sh \
+    0x5e93a736d04fbb25737aa40bee40171ef79f65fae833749e3c089fe7cc2161f1 \
+    '<template with ?>'
+```
+
+Other `SOLVER_ARGS` examples: `--cpu-pbkdf2`, `--path "m/44'/501'/1'/0'"`,
+`--address-type p2pkh`, `--seconds 3600`.
+
+### Splitting a search across machines
+
+Every range is disjoint, so you can shard the counter space across machines or
+terminals. Point each shard at its own output directory:
+
+```sh
+# Shard 0 of 4 over 2^33 candidates
+./run_forever.sh <ADDRESS> '<template>' 0 2147483648 268435456 ./brute-shard0
+# Shard 1 of 4
+./run_forever.sh <ADDRESS> '<template>' 2147483648 4294967296 268435456 ./brute-shard1
+# ...
+
+# Or split by chunk without checkpoints:
+./bloodhound target --target <ADDRESS> --template '<template>' --start 0 --count 268435456
+```
+
+---
+
+## Options reference
+
+```text
+--template STR     12- or 24-word template; ?/_/* mark unknown words (required for scan/target)
+--chain NAME       chain name (see supported chains; auto-detected from target)
+--address-type T   bitcoin/litecoin: p2pkh | p2wpkh | p2sh-p2wpkh
+                   bitcoin-cash: cashaddr | legacy
+--path PATH        derivation path (repeatable; chain-specific default)
+--start N          starting counter (default 0)
+--count N          number of counter values to search/generate
+--limit N          stop after N phrases (scan default 10; generate defaults to count)
+--forever          generate: run until interrupted or --seconds (alias --infinite)
+--seconds S        stop after S seconds
+--batch N          candidates per GPU dispatch (auto by default)
+--capacity N       checksum-match buffer size (auto by default)
+--threads N        GPU grid threads (default 65536)
+--cpu-pbkdf2       target mode: derive seeds on CPU instead of Metal GPU
+--quiet            suppress progress/statistics lines
+--words 12|24      generate: word count (required)
+--phrase STR       derive/check: complete 12- or 24-word phrase
+--target ADDR      target: address to match (required)
+-h, --help         show built-in usage
+```
+
+Mode aliases: `generate` and `gen` are equivalent.
+
+---
+
+## Performance and estimates
+
+Measured on this Apple M5 (10-core CPU/GPU, 16 GB):
+
+- Generic GPU checksum scan (24-word, 5 blanks): **~113 million candidates/sec**
+- PBKDF2-HMAC-SHA512 seed derivation, `target` mode on Solana
+  (12 words, 2 blanks, 4,194,304 candidates, 262,900 checksum-valid):
+  - **hybrid GPU+CPU (default): ~13.8 s end-to-end, ~19,000 seeds/sec**
+  - GPU PBKDF2 alone: ~22.5 s, ~11,700 seeds/sec
+  - CPU PBKDF2 alone (`--cpu-pbkdf2`): ~24 s, ~11,000 seeds/sec
+- `target` on Solana (24 words, 2 blanks, 4,194,304 candidates, 16,499
+  checksum-valid): **~1 s** end-to-end (scan-bound at this blank count)
+
+Apple CPU cores have hardware SHA-512 (`FEAT_SHA512`), so a few CPU cores match
+the Metal GPU kernel at PBKDF2. Running only one device leaves the other idle;
+the default `target` path runs **both at once** over a shared work-stealing
+cursor, so their throughputs add (~1.6x over either device alone here, and the
+split self-balances to whichever device is faster). `--cpu-pbkdf2` forces the
+CPU-only path.
+
+Seed-derivation estimates below use the ~19,000 seeds/sec hybrid rate:
+
+- 3 unknown words (9 words fixed):
+  - 12 words: 2^33 (~8.6B) candidates, ~537M seeds -> **~7.8 hours**
+  - 24 words: 2^33 (~8.6B) candidates, ~33.6M seeds -> **~30 minutes**
+- 4 unknown words (8 words fixed): 12-word ~1.8 years, 24-word ~42 days
+- 5 unknown words (7 words fixed):
+  - 12 words: 2^55 candidates -> ~3,700 years
+  - 24 words: 2^55 candidates -> ~235 years
+
+The estimates above are PBKDF2-bound and apply to Ed25519/SLIP-0010 chains such
+as Solana, Sui, Aptos, Stellar and NEAR. secp256k1 chains (Ethereum, Bitcoin,
+Cosmos, etc.) are instead limited by CPU EC key derivation at roughly
+2,500-4,000 seeds/sec on this machine.
+
+A full 5-blank search is not practical on one Mac. Fixing 2-3 blanks with
+clues/guesses makes it fast; without enough fixed words, split disjoint
+`--start`/`--count` ranges across many machines (or use `run_forever.sh` with
+checkpointing).
+
+Notes:
+
+- The hybrid GPU+CPU PBKDF2 path is used only in `target` mode; `scan` uses the
+  separate checksum kernel, and `generate` is pure CPU.
+- A checksum-valid phrase is not necessarily a useful/funded wallet; `scan` and
+  `generate` only guarantee BIP-39 checksum validity.
+- `run_forever.sh` uses the default hybrid path unless you pass `--cpu-pbkdf2`
+  in `SOLVER_ARGS`.
