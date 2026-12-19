@@ -211,6 +211,50 @@ stdout).
 
 ---
 
+## xpub matching and the gap limit
+
+Two `target`-mode options help when you know *where* funds are but not the exact
+address.
+
+### `--xpub` — match against an account extended public key
+
+If you have your account's extended public key (xpub) but lost words of the
+mnemonic, match seeds directly against it — no individual address needed. Each
+candidate seed's BIP32 account node is compared to the xpub (its chain code +
+public key), so a single xpub covers every address under that account.
+
+```sh
+# Recover the phrase behind an account xpub (secp256k1 chains only)
+./bloodhound target --xpub xpub6D36F...fWeRQ --chain ethereum \
+  --template 'easy fashion knock arctic eye magnet fatigue various evolve calm ? give'
+```
+
+- Works on secp256k1 chains (Ethereum, Bitcoin, Litecoin, Cosmos, …), not on
+  Ed25519 chains (Solana, Sui, …), which have no extended public keys.
+- Default account node is `m/44'/<coin>'/0'`. For BIP49 (ypub) or BIP84 (zpub)
+  layouts, pass the account path with `--path`, e.g. `--path "m/84'/0'/0'"`.
+- Only the chain code and public key are compared, so the xpub's own
+  version/depth metadata does not need to match.
+- `derive` prints a phrase's `account-xpub (m/44'/<coin>'/0')` line, handy for
+  testing and for exporting your own xpub.
+
+### `--gap N` — sweep unknown address indices
+
+When you know the right seed/template and chain but not which address index holds
+the funds, `--gap N` also derives the last path element at indices `0..N` and
+matches any of them.
+
+```sh
+# Try address indices 0..20 under the default path
+./bloodhound target --target 0x6a3e...db14 --chain ethereum --gap 20 \
+  --template 'easy ? knock arctic ? magnet fatigue various evolve calm inflict give'
+```
+
+The matched path (e.g. `m/44'/60'/0'/0/3`) is reported with the hit. Each extra
+index multiplies the per-candidate derivation work, so keep the gap modest.
+
+---
+
 ## `anagram` — recover a phrase whose words are known but the order is not
 
 Use this when you have the right words but the order is scrambled (a shuffled

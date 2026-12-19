@@ -888,10 +888,79 @@ static bool bip32_derive(const unsigned char seed[64], const std::vector<PathSte
     return true;
 }
 
+// Derive a BIP32 node, returning both its private key and chain code.
+static bool bip32_derive_node(const unsigned char seed[64], const std::vector<PathStep> &path,
+                              unsigned char out_key[32], unsigned char out_chain[32]) {
+    unsigned char key[32], chain[32];
+    if (!bip32_master(seed, key, chain)) return false;
+    for (const auto &step : path) {
+        unsigned char next_key[32], next_chain[32];
+        if (!bip32_ckd(key, chain, step.index, step.hardened, next_key, next_chain)) return false;
+        memcpy(key, next_key, 32);
+        memcpy(chain, next_chain, 32);
+    }
+    memcpy(out_key, key, 32);
+    memcpy(out_chain, chain, 32);
+    return true;
+}
+
+static bool hash160(const unsigned char *data, size_t len, unsigned char out[20]);
+static std::string base58check_encode(const unsigned char *data, size_t len);
+
+// Serialize the account node at `path` as an extended public key (xpub).
+// Metadata (version/depth/fingerprint/child number) is filled in correctly, but
+// note that xpub matching compares only the chain code + public key.
+static bool serialize_xpub(const unsigned char seed[64], const std::vector<PathStep> &path,
+                           std::string &out) {
+    unsigned char key[32], chain[32];
+    if (!bip32_derive_node(seed, path, key, chain)) return false;
+    unsigned char cpub[33]; size_t plen = 0;
+    if (!secp_pubkey(key, cpub, sizeof(cpub), plen, true) || plen != 33) return false;
+    unsigned char fp[4] = {0, 0, 0, 0};
+    if (!path.empty()) {
+        std::vector<PathStep> parent(path.begin(), path.end() - 1);
+        unsigned char pk[32], pc[32];
+        if (!bip32_derive_node(seed, parent, pk, pc)) return false;
+        unsigned char ppub[33]; size_t pl = 0;
+        if (!secp_pubkey(pk, ppub, sizeof(ppub), pl, true) || pl != 33) return false;
+        unsigned char h160[20];
+        if (!hash160(ppub, 33, h160)) return false;
+        memcpy(fp, h160, 4);
+    }
+    uint32_t childnum = path.empty() ? 0u
+        : (path.back().index | (path.back().hardened ? 0x80000000u : 0u));
+    unsigned char payload[78];
+    uint32_t ver = 0x0488B21Eu; // "xpub"
+    payload[0] = (unsigned char)(ver >> 24); payload[1] = (unsigned char)(ver >> 16);
+    payload[2] = (unsigned char)(ver >> 8);  payload[3] = (unsigned char)ver;
+    payload[4] = (unsigned char)path.size();
+    memcpy(payload + 5, fp, 4);
+    payload[9]  = (unsigned char)(childnum >> 24); payload[10] = (unsigned char)(childnum >> 16);
+    payload[11] = (unsigned char)(childnum >> 8);  payload[12] = (unsigned char)childnum;
+    memcpy(payload + 13, chain, 32);
+    memcpy(payload + 45, cpub, 33);
+    out = base58check_encode(payload, 78);
+    return true;
+}
+
+// Decode an extended public key to its canonical match string: compressed
+// public key (33 bytes) + chain code (32 bytes), hex, colon-separated. Matching
+// compares only these, so version/depth/fingerprint metadata is ignored.
+static bool xpub_canonical(const std::string &ext, std::string &canonical) {
+    std::vector<unsigned char> payload;
+    if (!base58check_decode(ext, payload) || payload.size() != 78) return false;
+    const unsigned char *chain = payload.data() + 13;
+    const unsigned char *key = payload.data() + 45;
+    if (key[0] != 0x02 && key[0] != 0x03) return false; // must be a public key
+    canonical = hex32(key, 33) + ":" + hex32(chain, 32);
+    return true;
+}
+
 struct TargetInfo {
     ChainKind chain = CHAIN_SOLANA;
     AddrType addr_type = ADDR_DEFAULT;
-    std::string canonical; // normalized address string for exact comparison
+    std::string canonical; // normalized address string (or xpub pub:chain) for exact comparison
+    bool is_xpub = false;  // match against an account extended public key
 };
 
 struct DerivedResult {
@@ -1030,9 +1099,25 @@ static std::string default_path_for(ChainKind c, AddrType at) {
 
 static bool derive_chain(const unsigned char seed[64], ChainKind chain, AddrType addr_type,
                          const std::vector<PathStep> &path, const std::string &path_str,
-                         DerivedResult &out) {
+                         DerivedResult &out, bool xpub_mode = false) {
     out.path = path_str;
     out.pub_len = 0;
+
+    // xpub matching: derive the BIP32 node at `path` and emit its compressed
+    // public key + chain code as the canonical string. secp256k1 chains only
+    // (SLIP-0010 Ed25519 has no public/extended-key derivation).
+    if (xpub_mode) {
+        if (chain_is_ed25519(chain)) return false;
+        unsigned char nkey[32], nchain[32];
+        if (!bip32_derive_node(seed, path, nkey, nchain)) return false;
+        unsigned char cpub[33]; size_t plen = 0;
+        if (!secp_pubkey(nkey, cpub, sizeof(cpub), plen, true) || plen != 33) return false;
+        out.pub_len = 33;
+        memcpy(out.pub, cpub, 33);
+        memcpy(out.priv, nkey, 32);
+        out.address = hex32(cpub, 33) + ":" + hex32(nchain, 32);
+        return true;
+    }
 
     if (chain_is_ed25519(chain)) {
         unsigned char pub[32];
@@ -1311,12 +1396,14 @@ struct Options {
     bool forever = false;    // generate mode: run until interrupted / --seconds
     int word_count = 0; // generate mode: 12 or 24
     std::string bag;    // anagram mode: pool of words to permute over the blanks
+    std::string xpub;   // target: match against an account extended public key
+    uint32_t gap = 0;   // target: also try address indices 0..gap (last path element)
 };
 
 static void usage(const char *argv0) {
     std::cerr
         << "Usage:\n"
-        << "  " << argv0 << " target --target <ADDRESS> --template STR [--chain NAME] [options]\n"
+        << "  " << argv0 << " target (--target <ADDRESS> | --xpub <KEY>) --template STR [--chain NAME] [options]\n"
         << "  " << argv0 << " scan   --template STR [--limit N] [--count N] [--seconds S] [--batch N]\n"
         << "  " << argv0 << " anagram  --target <ADDRESS> --bag \"<words>\" [--template STR] [--chain NAME]\n"
         << "  " << argv0 << " generate --words 12|24 [--count N] [--limit N] [--start N] [--forever]\n"
@@ -1336,6 +1423,10 @@ static void usage(const char *argv0) {
         << "                     kava | terra | secret | crypto-org | bnb-beacon | ripple |\n"
         << "                     stellar | sui | aptos | near (auto-detected from target)\n"
         << "  --address-type T   bitcoin/litecoin: p2pkh | p2wpkh | p2sh-p2wpkh | cashaddr\n"
+        << "  --xpub KEY         match an account extended public key instead of an address\n"
+        << "                     (secp256k1 chains; default node m/44'/<coin>'/0', override --path).\n"
+        << "                     `derive` prints a phrase's account-xpub for use here.\n"
+        << "  --gap N            also try the last path element at indices 0..N (unknown index)\n"
         << "  --path PATH        derivation path, repeatable (chain-specific default)\n"
         << "  --start N          starting counter (default 0)\n"
         << "  --count N          number of counter values to search/generate\n"
@@ -1909,6 +2000,8 @@ static bool resolve_chain_config(const Options &opt, bool target_required, Chain
                       << " (see --help for the supported chains)\n";
             return false;
         }
+    } else if (target_required && !opt.xpub.empty()) {
+        chain = CHAIN_BITCOIN; // xpub without --chain: default to Bitcoin
     } else if (target_required) {
         bool has_0x = opt.target.size() >= 2 && opt.target[0] == '0' &&
                       (opt.target[1] == 'x' || opt.target[1] == 'X');
@@ -1959,8 +2052,18 @@ static bool resolve_chain_config(const Options &opt, bool target_required, Chain
         addr_type = ADDR_DEFAULT;
     }
 
+    bool xpub_mode = target_required && !opt.xpub.empty();
     path_strs = opt.paths;
-    if (path_strs.empty()) path_strs.push_back(default_path_for(chain, addr_type));
+    if (path_strs.empty()) {
+        if (xpub_mode) {
+            // Default to the BIP44 account node m/44'/<coin>'/0'. For ypub/zpub
+            // (BIP49/84) or other layouts, pass --path explicitly.
+            int coin = chain_slip44(chain);
+            path_strs.push_back("m/44'/" + std::to_string(coin) + "'/0'");
+        } else {
+            path_strs.push_back(default_path_for(chain, addr_type));
+        }
+    }
     paths.clear();
     for (const auto &ps : path_strs) {
         std::vector<PathStep> steps = parse_path_steps(ps);
@@ -1972,10 +2075,43 @@ static bool resolve_chain_config(const Options &opt, bool target_required, Chain
         paths.push_back(steps);
     }
 
+    // Gap limit: also try the last path element at indices 0..gap (address-index
+    // sweep for when the index that holds funds is unknown). Not for xpub mode.
+    if (opt.gap > 0 && !xpub_mode) {
+        std::vector<std::vector<PathStep>> xp;
+        std::vector<std::string> xs;
+        for (size_t p = 0; p < paths.size(); ++p) {
+            if (paths[p].empty()) { xp.push_back(paths[p]); xs.push_back(path_strs[p]); continue; }
+            bool hard = paths[p].back().hardened;
+            std::string base = path_strs[p];
+            size_t sl = base.find_last_of('/');
+            std::string prefix = (sl == std::string::npos) ? std::string() : base.substr(0, sl + 1);
+            for (uint32_t gi = 0; gi <= opt.gap; ++gi) {
+                std::vector<PathStep> steps = paths[p];
+                steps.back().index = gi;
+                xp.push_back(steps);
+                xs.push_back(prefix + std::to_string(gi) + (hard ? "'" : ""));
+            }
+        }
+        paths.swap(xp);
+        path_strs.swap(xs);
+    }
+
     if (target_required) {
         target.chain = chain;
         target.addr_type = addr_type;
-        if (!validate_and_normalize_target(chain, addr_type, opt.target, target.canonical)) {
+        if (xpub_mode) {
+            if (chain_is_ed25519(chain)) {
+                std::cerr << "xpub matching is only for secp256k1 chains (not "
+                          << chain_name(chain) << ")\n";
+                return false;
+            }
+            target.is_xpub = true;
+            if (!xpub_canonical(opt.xpub, target.canonical)) {
+                std::cerr << "Invalid extended public key (--xpub): " << opt.xpub << "\n";
+                return false;
+            }
+        } else if (!validate_and_normalize_target(chain, addr_type, opt.target, target.canonical)) {
             return false;
         }
     }
@@ -2038,6 +2174,8 @@ int main(int argc, char **argv) {
                 opt.word_count = (int)v;
             } else if (a == "--template") opt.tmpl = need("--template");
             else if (a == "--bag") opt.bag = need("--bag");
+            else if (a == "--xpub") opt.xpub = need("--xpub");
+            else if (a == "--gap") opt.gap = (uint32_t)need_u64("--gap");
             else if (a == "--chain") opt.chain = need("--chain");
             else if (a == "--address-type") opt.address_type = need("--address-type");
             else if (a == "--path") opt.paths.push_back(need("--path"));
@@ -2138,6 +2276,17 @@ int main(int argc, char **argv) {
                         }
                     }
                     std::cout << "privhex: " << hex32(d.priv, 32) << "\n";
+                }
+                // For secp256k1 chains, also print the BIP44 account extended
+                // public key (xpub), which can be fed back to `target --xpub`.
+                if (!chain_is_ed25519(chain)) {
+                    int coin = chain_slip44(chain);
+                    std::string acct = "m/44'/" + std::to_string(coin) + "'/0'";
+                    std::vector<PathStep> apath = parse_path_steps(acct);
+                    std::string xpub;
+                    if (serialize_xpub(seed, apath, xpub)) {
+                        std::cout << "account-xpub (" << acct << "): " << xpub << "\n";
+                    }
                 }
             }
             return 0;
@@ -2323,7 +2472,7 @@ int main(int argc, char **argv) {
                             if (mnemonic_to_seed(phrase, seed)) {
                                 for (size_t k = 0; k < paths.size(); ++k) {
                                     DerivedResult d;
-                                    if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d)) continue;
+                                    if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) continue;
                                     if (derived_matches(d, target)) {
                                         std::lock_guard<std::mutex> lk(res_mtx);
                                         if (!stop.exchange(true)) {
@@ -2368,7 +2517,14 @@ int main(int argc, char **argv) {
         std::vector<std::string> path_strs;
         bool have_target = false;
         if (opt.mode == "target") {
-            if (opt.target.empty()) { std::cerr << "target mode needs --target <ADDRESS>\n"; return 2; }
+            if (opt.target.empty() && opt.xpub.empty()) {
+                std::cerr << "target mode needs --target <ADDRESS> or --xpub <EXTENDED_KEY>\n";
+                return 2;
+            }
+            if (!opt.target.empty() && !opt.xpub.empty()) {
+                std::cerr << "use either --target or --xpub, not both\n";
+                return 2;
+            }
             if (!resolve_chain_config(opt, true, chain, addr_type, target, paths, path_strs)) {
                 return 2;
             }
@@ -2409,7 +2565,7 @@ int main(int argc, char **argv) {
                 bool found = false;
                 for (size_t k = 0; k < paths.size(); ++k) {
                     DerivedResult d;
-                    if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d)) {
+                    if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) {
                         std::cerr << "derive failed\n";
                         return 1;
                     }
@@ -2601,7 +2757,7 @@ int main(int argc, char **argv) {
                         if (!mnemonic_to_seed(phrase, seed)) continue;
                         for (size_t k = 0; k < paths.size(); ++k) {
                             DerivedResult d;
-                            if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d)) continue;
+                            if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) continue;
                             if (derived_matches(d, target)) { set_found(phrase, d); return; }
                         }
                     }
@@ -2617,7 +2773,7 @@ int main(int argc, char **argv) {
                     memcpy(seed, seeds + i * 64, 64);
                     for (size_t k = 0; k < paths.size(); ++k) {
                         DerivedResult d;
-                        if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d)) continue;
+                        if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) continue;
                         if (derived_matches(d, target)) {
                             std::string phrase;
                             phrase_into(slot.ctrs[i], cfg, phrase);
