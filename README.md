@@ -524,10 +524,13 @@ OpenSSL and are worth running after any change to the Metal field code:
 ./bloodhound secp-selftest --count 200000 # full k*G vs OpenSSL, with timings
 ```
 
-For secp256k1 chains, `target` recovery **defaults** to a GPU-accelerated path:
-the CPU cores checksum-filter candidates and run PBKDF2 + HMAC-SHA512 CKD in
-parallel, and the GPU batches every EC scalar multiply (non-hardened parent
-public keys and the final public key). Pass `--cpu-pbkdf2` to force the pure-CPU
+For secp256k1 chains, `target` recovery **defaults** to a GPU-accelerated path.
+Each window of checksum-valid candidates is derived with PBKDF2 split across the
+GPU (`bip39_seed_kernel`) and the CPU cores **concurrently** — roughly half
+each, so both devices derive seeds at once instead of the GPU idling — then the
+GPU batches every EC scalar multiply (non-hardened parent public keys and the
+final public key) with the comb kernel while the CPU does the BIP32 CKD and
+affine conversion in parallel. Pass `--cpu-pbkdf2` to force the pure-CPU
 fallback. ed25519 chains (Solana, Sui, …) and `--xpub` use the CPU/GPU-PBKDF2
 consumer instead.
 
@@ -543,17 +546,22 @@ candidates), verified identical results across paths:**
 
 | path | wall | notes |
 |------|------|-------|
-| GPU secp (default) | **18.3 s** | GPU PBKDF2 + GPU comb EC; near the GPU PBKDF2 floor |
+| GPU secp, split PBKDF2 (default) | **~11.5 s** | GPU+CPU PBKDF2 concurrently + GPU comb EC |
+| GPU secp, CPU-only PBKDF2 | 18.3 s | earlier default; GPU idle during PBKDF2 |
 | CPU only (`--cpu-pbkdf2`) | 42 s | all cores, hardware SHA-512 |
 | old hybrid (GPU PBKDF2 + serial CPU EC) | 54 s | single-threaded key derivation starved cores |
 
-The GPU path is **~2.3–2.9x faster** and is the new default. Wall time for a real
-recovery is proportional to where the seed falls in the search: both paths scan
-in order, so the average case is ~half a full scan. (The counter-order GPU scan
-and the grid-order CPU scan reach a *given* seed at different times, so a single
-lucky target can favor either — compare on a full scan, not one address.) The
-remaining floor is PBKDF2 throughput: 2048 HMAC-SHA512 per candidate, already
-spread across the GPU and all CPU cores.
+The default path is **~3.7x faster than pure CPU** and ~4.7x the old hybrid.
+Splitting PBKDF2 across both devices removed the single biggest waste — the GPU
+sitting idle while the CPU ran every PBKDF2 — and cut the wall from 18.3 s to
+~11.5 s.
+
+Wall time for a real recovery is proportional to where the seed falls in the
+search: the path scans in counter order, so the average case is ~half a full
+scan. The remaining floor is PBKDF2 throughput (2048 HMAC-SHA512 per candidate),
+now spread across the GPU and all CPU cores. The next lever is overlapping a
+window's EC+affine stage with the next window's PBKDF2 (and batch-inverting the
+affine step), which would hide the ~2–3 s currently spent outside PBKDF2.
 
 Seed-derivation estimates below use the ~19,000 seeds/sec hybrid rate:
 

@@ -2487,6 +2487,85 @@ struct GpuSecp {
     }
 };
 
+// GPU PBKDF2-HMAC-SHA512 context (bip39_seed_kernel from sha256_scan.metal),
+// used to offload a share of each window's seed derivation to the GPU while the
+// CPU cores derive the rest in parallel. begin() dispatches asynchronously so
+// the caller can run CPU PBKDF2 concurrently, then wait_copy() collects seeds.
+struct GpuPbkdf2 {
+    id<MTLDevice> device = nil;
+    id<MTLComputePipelineState> pso = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLBuffer> pwbuf = nil, seedbuf = nil, spbuf = nil;
+    id<MTLCommandBuffer> cb = nil;
+    size_t cap = 0, pending = 0;
+
+    bool init(const std::string &exe) {
+        device = MTLCreateSystemDefaultDevice();
+        if (!device) { std::cerr << "No Metal device\n"; return false; }
+        size_t slash = exe.find_last_of('/');
+        std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
+        std::string path = dir + "/sha256_scan.metal";
+        std::ifstream kf(path);
+        if (!kf) { std::cerr << "Cannot open " << path << "\n"; return false; }
+        std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+        NSError *e = nil;
+        MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
+        copts.mathMode = MTLMathModeFast;
+        id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()]
+                                                  options:copts error:&e];
+        if (!lib) { std::cerr << "Failed to compile sha256_scan.metal: "
+                              << (e ? [[e localizedDescription] UTF8String] : "unknown") << "\n"; return false; }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"bip39_seed_kernel"];
+        if (!fn) { std::cerr << "bip39_seed_kernel not found\n"; return false; }
+        pso = [device newComputePipelineStateWithFunction:fn error:&e];
+        if (!pso) { std::cerr << "PBKDF2 pipeline error\n"; return false; }
+        queue = [device newCommandQueue];
+        spbuf = [device newBufferWithLength:sizeof(SeedParams) options:MTLResourceStorageModeShared];
+        return true;
+    }
+    void ensure(size_t n) {
+        if (n <= cap) return;
+        cap = n;
+        pwbuf = [device newBufferWithLength:cap * SEED_STRIDE options:MTLResourceStorageModeShared];
+        seedbuf = [device newBufferWithLength:cap * 64 options:MTLResourceStorageModeShared];
+    }
+    // Dispatch PBKDF2 for phrases[off .. off+n) asynchronously.
+    void begin(const std::vector<std::string> &phrases, size_t off, size_t n) {
+        ensure(n);
+        pending = n;
+        if (n == 0) return;
+        unsigned char *pw = (unsigned char *)[pwbuf contents];
+        for (size_t i = 0; i < n; ++i) {
+            const std::string &ph = phrases[off + i];
+            uint16_t len = (uint16_t)ph.size();
+            unsigned char *rec = pw + i * SEED_STRIDE;
+            rec[0] = (unsigned char)(len & 0xff);
+            rec[1] = (unsigned char)(len >> 8);
+            memcpy(rec + 2, ph.data(), len);
+        }
+        SeedParams sp; sp.stride = (uint32_t)SEED_STRIDE; sp.base = 0; sp.count = (uint32_t)n;
+        memcpy([spbuf contents], &sp, sizeof(sp));
+        cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:pwbuf offset:0 atIndex:0];
+        [enc setBuffer:spbuf offset:0 atIndex:1];
+        [enc setBuffer:seedbuf offset:0 atIndex:2];
+        NSUInteger ng = (n + SEED_TG - 1) / SEED_TG;
+        [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(SEED_TG, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+    }
+    // Wait for the dispatch and copy its `pending` seeds (64 bytes each) to out.
+    bool wait_copy(unsigned char *out) {
+        if (pending == 0) return true;
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) return false;
+        memcpy(out, [seedbuf contents], pending * 64);
+        return true;
+    }
+};
+
 // Batched secp256k1 address derivation for a chunk of `n` seeds along one path.
 // BIP32 CKD (HMAC-SHA512) and affine conversion run on the CPU in parallel; all
 // EC scalar multiplies (non-hardened parent pubkeys + final pubkey) are batched
@@ -3037,8 +3116,14 @@ int main(int argc, char **argv) {
         if (secp_gpu_path) {
             GpuSecp gpu;
             if (!gpu.init(argv[0])) return 1;
+            GpuPbkdf2 pbk;
+            if (!pbk.init(argv[0])) return 1;
             unsigned hw = std::thread::hardware_concurrency(); if (!hw) hw = 8;
             const size_t CHUNK = 16384;
+            // Fraction of each window's PBKDF2 sent to the GPU; the CPU cores
+            // derive the rest concurrently. ~0.5 balances the two on the M5.
+            double GPU_FRAC = 0.5;
+            if (const char *e = getenv("BH_GPU_FRAC")) { double v = atof(e); if (v > 0 && v < 1) GPU_FRAC = v; }
             int nwords = cfg.nwords;
             std::vector<unsigned char> seeds; seeds.reserve(CHUNK * 64);
             std::vector<uint64_t> ctrs; ctrs.reserve(CHUNK);
@@ -3078,38 +3163,53 @@ int main(int argc, char **argv) {
             uint64_t window = CHUNK * cs_denom;
             for (uint64_t base = 0; base < count && !found && !gpu_fail; base += window) {
                 uint64_t wcount = std::min<uint64_t>(window, count - base);
-                // Generate seeds in parallel: checksum filter + PBKDF2 per thread.
-                std::vector<std::vector<unsigned char>> tseed(hw);
+                // 1. Parallel checksum filter: collect valid (ctr, phrase) in
+                //    counter order (PBKDF2 deferred so GPU + CPU can share it).
                 std::vector<std::vector<uint64_t>> tctr(hw);
+                std::vector<std::vector<std::string>> tph(hw);
                 std::vector<std::thread> gens;
                 size_t per = (size_t)((wcount + hw - 1) / hw);
                 for (unsigned t = 0; t < hw; ++t) {
                     size_t a = (size_t)t * per, bnd = std::min<size_t>((size_t)wcount, a + per);
                     if (a >= bnd) break;
                     gens.emplace_back([&, t, a, bnd]() {
-                        std::string ph; ph.reserve(200);
-                        unsigned char sd[64];
                         int idx[24];
                         for (size_t j = a; j < bnd; ++j) {
                             uint64_t ctr = opt.start + base + j;
                             fill_idx(ctr, cfg, idx);
                             if (!checksum_valid_idx(idx, nwords)) continue;
-                            ph.clear();
+                            std::string ph; ph.reserve(200);
                             for (int i = 0; i < nwords; ++i) { if (i) ph.push_back(' '); ph += g_words[idx[i]]; }
-                            if (!mnemonic_to_seed(ph, sd)) continue;
-                            tseed[t].insert(tseed[t].end(), sd, sd + 64);
                             tctr[t].push_back(ctr);
+                            tph[t].push_back(std::move(ph));
                         }
                     });
                 }
                 for (auto &g : gens) g.join();
-                seeds.clear(); ctrs.clear();
-                for (unsigned t = 0; t < hw; ++t) {
-                    seeds.insert(seeds.end(), tseed[t].begin(), tseed[t].end());
-                    ctrs.insert(ctrs.end(), tctr[t].begin(), tctr[t].end());
+                ctrs.clear();
+                std::vector<std::string> vph;
+                for (unsigned t = 0; t < hw; ++t)
+                    for (size_t i = 0; i < tctr[t].size(); ++i) {
+                        ctrs.push_back(tctr[t][i]);
+                        vph.push_back(std::move(tph[t][i]));
+                    }
+                size_t cnt = ctrs.size();
+                cs_matches += cnt;
+                if (cnt) {
+                    // 2. Split PBKDF2: GPU derives [0,g) while CPU cores derive
+                    //    [g,cnt) in parallel; the two overlap.
+                    seeds.assign(cnt * 64, 0);
+                    size_t gshare = (size_t)(cnt * GPU_FRAC);
+                    pbk.begin(vph, 0, gshare);
+                    parallel_for(cnt - gshare, hw, [&](size_t a, size_t b) {
+                        unsigned char sd[64];
+                        for (size_t i = gshare + a; i < gshare + b; ++i)
+                            if (mnemonic_to_seed(vph[i], sd)) memcpy(&seeds[i * 64], sd, 64);
+                    });
+                    if (!pbk.wait_copy(seeds.data())) gpu_fail = true;
+                    // 3. GPU EC + parallel CKD/affine + compare.
+                    if (!gpu_fail) flush(); else { seeds.clear(); ctrs.clear(); }
                 }
-                cs_matches += ctrs.size();
-                flush();
                 if (opt.seconds > 0) {
                     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
                     if (el >= opt.seconds) break;
