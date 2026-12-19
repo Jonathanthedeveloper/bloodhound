@@ -211,6 +211,41 @@ stdout).
 
 ---
 
+## `anagram` — recover a phrase whose words are known but the order is not
+
+Use this when you have the right words but the order is scrambled (a shuffled
+paper backup, word magnets, a jumbled list). BIP-39 is order-sensitive, so each
+arrangement is a different wallet. `anagram` permutes a `--bag` of words over the
+blank positions, keeps only checksum-valid arrangements, and derives/matches each
+against `--target`.
+
+```sh
+# Whole phrase scrambled: permute all 12 (or 24) bag words
+./bloodhound anagram --target <ADDRESS> \
+  --bag 'easy fashion knock arctic eye magnet fatigue various evolve calm inflict give'
+
+# Only some positions unknown: pin the rest with a template, float the bag words
+# into the blanks (here the last three words, in some order)
+./bloodhound anagram --target <ADDRESS> \
+  --template 'word1 word2 ... word21 ? ? ?' \
+  --bag 'churn album juice'
+```
+
+- Without `--template`, the `--bag` must be a full 12 or 24 words and all
+  positions are permuted.
+- With `--template`, fixed words pin their positions and the `--bag` fills the
+  blanks; the bag size must equal the number of blanks.
+- Duplicate words in the bag are handled (identical arrangements are not retried).
+- `--chain`, `--address-type`, and `--path` work as in `target`.
+- `--seconds S` time-boxes the search; the run is multi-threaded on the CPU.
+
+Cost grows as the factorial of the number of floating words: a handful of blanks
+is instant, a full 12-word scramble is `12! ≈ 4.8e8` arrangements (minutes on
+CPU), and a full 24-word scramble is infeasible — pin as many positions as you
+can with `--template`.
+
+---
+
 ## `generate` — brute-force checksum-valid BIP-39 phrases
 
 `generate` enumerates entropy counters and emits checksum-valid 12- or 24-word

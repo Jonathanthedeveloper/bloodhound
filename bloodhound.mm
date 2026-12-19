@@ -1165,6 +1165,27 @@ static void build_entropy(const int *idx, int nwords, uint32_t words[8], uint32_
     checksum = (idx[nwords - 1] >= 0) ? ((uint32_t)idx[nwords - 1] & mask) : 0u;
 }
 
+// True if a fully-specified 12/24 word-index array has a valid BIP-39 checksum.
+static bool checksum_valid_idx(const int *idx, int nwords) {
+    int cs_bits = (nwords == 12) ? 4 : 8;
+    int ent_len = (nwords == 12) ? 16 : 32;
+    uint32_t words[8];
+    uint32_t expected_cs = 0;
+    build_entropy(idx, nwords, words, expected_cs);
+    unsigned char entropy[32];
+    memset(entropy, 0, sizeof(entropy));
+    for (int i = 0; i < ent_len / 4; ++i) {
+        entropy[4 * i]     = (unsigned char)(words[i] >> 24);
+        entropy[4 * i + 1] = (unsigned char)(words[i] >> 16);
+        entropy[4 * i + 2] = (unsigned char)(words[i] >> 8);
+        entropy[4 * i + 3] = (unsigned char)(words[i]);
+    }
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(entropy, (size_t)ent_len, digest);
+    unsigned int got_cs = (unsigned int)digest[0] >> (8 - cs_bits);
+    return got_cs == expected_cs;
+}
+
 // Map one 11-bit word variable (at 0-based word position pos0) into the
 // 32-bit entropy words used by the generic Metal kernel. A word spans at
 // most two 32-bit entropy words.
@@ -1289,6 +1310,7 @@ struct Options {
     bool cpu_pbkdf2 = false; // target mode: force CPU PBKDF2 instead of Metal
     bool forever = false;    // generate mode: run until interrupted / --seconds
     int word_count = 0; // generate mode: 12 or 24
+    std::string bag;    // anagram mode: pool of words to permute over the blanks
 };
 
 static void usage(const char *argv0) {
@@ -1296,6 +1318,7 @@ static void usage(const char *argv0) {
         << "Usage:\n"
         << "  " << argv0 << " target --target <ADDRESS> --template STR [--chain NAME] [options]\n"
         << "  " << argv0 << " scan   --template STR [--limit N] [--count N] [--seconds S] [--batch N]\n"
+        << "  " << argv0 << " anagram  --target <ADDRESS> --bag \"<words>\" [--template STR] [--chain NAME]\n"
         << "  " << argv0 << " generate --words 12|24 [--count N] [--limit N] [--start N] [--forever]\n"
         << "  " << argv0 << " derive --phrase \"12 or 24 words\" [--chain NAME] --path PATH\n"
         << "  " << argv0 << " check  --phrase \"12 or 24 words\"\n\n"
@@ -2014,6 +2037,7 @@ int main(int argc, char **argv) {
                 }
                 opt.word_count = (int)v;
             } else if (a == "--template") opt.tmpl = need("--template");
+            else if (a == "--bag") opt.bag = need("--bag");
             else if (a == "--chain") opt.chain = need("--chain");
             else if (a == "--address-type") opt.address_type = need("--address-type");
             else if (a == "--path") opt.paths.push_back(need("--path"));
@@ -2197,6 +2221,135 @@ int main(int argc, char **argv) {
                           << " phrases/s\n";
             }
             return 0;
+        }
+
+        // Anagram: the words are known but the order is not. A --bag of words is
+        // permuted over the blank positions (a --template may pin known
+        // positions); each arrangement is checksum-filtered, then the valid ones
+        // are derived and matched against the target. Order matters in BIP-39, so
+        // this recovers a shuffled backup.
+        if (opt.mode == "anagram") {
+            ChainKind chain; AddrType addr_type; TargetInfo target;
+            std::vector<std::vector<PathStep>> paths; std::vector<std::string> path_strs;
+            if (!resolve_chain_config(opt, true, chain, addr_type, target, paths, path_strs))
+                return 2;
+
+            if (opt.bag.empty()) { std::cerr << "anagram needs --bag \"<words>\"\n"; return 2; }
+            std::vector<int> pool;
+            {
+                std::istringstream iss(opt.bag); std::string w;
+                while (iss >> w) {
+                    auto it = g_index.find(w);
+                    if (it == g_index.end()) { std::cerr << "Invalid BIP-39 word in --bag: " << w << "\n"; return 1; }
+                    pool.push_back(it->second);
+                }
+            }
+
+            int base_idx[24]; for (int &x : base_idx) x = -1;
+            std::vector<int> blank_pos;
+            int nwords;
+            if (!opt.tmpl.empty()) {
+                std::istringstream iss(opt.tmpl); std::vector<std::string> toks; std::string t;
+                while (iss >> t) toks.push_back(t);
+                if (toks.size() != 12 && toks.size() != 24) {
+                    std::cerr << "--template needs 12 or 24 tokens, got " << toks.size() << "\n"; return 2;
+                }
+                nwords = (int)toks.size();
+                for (int i = 0; i < nwords; ++i) {
+                    if (toks[i] == "?" || toks[i] == "_" || toks[i] == "*") blank_pos.push_back(i);
+                    else {
+                        auto it = g_index.find(toks[i]);
+                        if (it == g_index.end()) { std::cerr << "--template position " << (i + 1)
+                            << ": not a BIP-39 word: " << toks[i] << "\n"; return 2; }
+                        base_idx[i] = it->second;
+                    }
+                }
+            } else {
+                if (pool.size() != 12 && pool.size() != 24) {
+                    std::cerr << "anagram without --template needs a 12- or 24-word --bag\n"; return 2;
+                }
+                nwords = (int)pool.size();
+                for (int i = 0; i < nwords; ++i) blank_pos.push_back(i);
+            }
+            int K = (int)blank_pos.size();
+            if (K == 0) { std::cerr << "no blanks to permute\n"; return 2; }
+            if ((int)pool.size() != K) {
+                std::cerr << "--bag has " << pool.size() << " words but there are "
+                          << K << " blank position(s) to fill\n"; return 2;
+            }
+            if (!opt.quiet && K >= 13)
+                std::cerr << "note: " << K << " floating words means up to " << K
+                          << "! arrangements; this can take a long time.\n";
+
+            std::sort(pool.begin(), pool.end());
+            std::vector<int> firsts;
+            for (size_t i = 0; i < pool.size(); ++i)
+                if (i == 0 || pool[i] != pool[i - 1]) firsts.push_back(pool[i]);
+
+            std::atomic<bool> stop{false};
+            std::atomic<uint64_t> progress{0};
+            std::atomic<size_t> fi{0};
+            std::mutex res_mtx;
+            std::string found_phrase, found_path; DerivedResult found_result; bool found = false;
+            auto t0 = std::chrono::steady_clock::now();
+
+            auto worker = [&]() {
+                (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+                int idx[24];
+                unsigned char seed[64];
+                uint64_t local = 0;
+                while (!stop.load(std::memory_order_relaxed)) {
+                    size_t u = fi.fetch_add(1, std::memory_order_relaxed);
+                    if (u >= firsts.size()) break;
+                    int fv = firsts[u];
+                    std::vector<int> rem; rem.reserve(pool.size() - 1);
+                    bool removed = false;
+                    for (int x : pool) { if (!removed && x == fv) { removed = true; continue; } rem.push_back(x); }
+                    do {
+                        if ((++local & 0xffff) == 0) {
+                            if (stop.load(std::memory_order_relaxed)) break;
+                            if (opt.seconds > 0 &&
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= opt.seconds) {
+                                stop.store(true); break;
+                            }
+                            progress.fetch_add(0x10000, std::memory_order_relaxed);
+                        }
+                        memcpy(idx, base_idx, sizeof(idx));
+                        idx[blank_pos[0]] = fv;
+                        for (int j = 1; j < K; ++j) idx[blank_pos[j]] = rem[j - 1];
+                        if (checksum_valid_idx(idx, nwords)) {
+                            std::string phrase;
+                            for (int i = 0; i < nwords; ++i) { if (i) phrase.push_back(' '); phrase += g_words[idx[i]]; }
+                            if (mnemonic_to_seed(phrase, seed)) {
+                                for (size_t k = 0; k < paths.size(); ++k) {
+                                    DerivedResult d;
+                                    if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d)) continue;
+                                    if (derived_matches(d, target)) {
+                                        std::lock_guard<std::mutex> lk(res_mtx);
+                                        if (!stop.exchange(true)) {
+                                            found_phrase = phrase; found_path = d.path; found_result = d; found = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } while (std::next_permutation(rem.begin(), rem.end()) &&
+                             !stop.load(std::memory_order_relaxed));
+                }
+            };
+
+            unsigned int hw = std::thread::hardware_concurrency();
+            if (hw == 0) hw = 8;
+            unsigned int nthr = std::min<unsigned int>(hw, std::max<unsigned int>(1, (unsigned int)firsts.size()));
+            std::vector<std::thread> th;
+            for (unsigned int i = 0; i < nthr; ++i) th.emplace_back(worker);
+            for (auto &t : th) t.join();
+
+            if (found) { print_found(found_phrase, chain, addr_type, found_path, found_result); return 0; }
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cerr << "No matching arrangement found. elapsed=" << elapsed << "s\n";
+            return 1;
         }
 
         if (opt.mode != "scan" && opt.mode != "target") {
