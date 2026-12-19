@@ -2245,6 +2245,7 @@ static bool run_secp_selftest(const std::string &exe, int n) {
         id<MTLBuffer> cbuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
         memcpy([cbuf contents], &cnt, sizeof(cnt));
 
+        auto gpu_t0 = std::chrono::steady_clock::now();
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
@@ -2258,6 +2259,17 @@ static bool run_secp_selftest(const std::string &exe, int n) {
         [cb commit];
         [cb waitUntilCompleted];
         if ([cb status] == MTLCommandBufferStatusError) { std::cerr << "GPU error\n"; return false; }
+        double gpu_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - gpu_t0).count();
+        std::cerr << "  GPU k*G: " << n << " in " << gpu_s << "s = "
+                  << (n / gpu_s / 1000.0) << " k/s\n";
+        {
+            auto c0 = std::chrono::steady_clock::now();
+            unsigned char tmp[65]; size_t tl = 0;
+            for (int i = 0; i < n; ++i) secp_pubkey(scalars.data() + (size_t)i * 32, tmp, sizeof(tmp), tl, false);
+            double cs = std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+            std::cerr << "  CPU k*G (1 core, OpenSSL): " << n << " in " << cs << "s = "
+                      << (n / cs / 1000.0) << " k/s\n";
+        }
 
         BIGNUM *p = nullptr;
         BN_hex2bn(&p, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F");

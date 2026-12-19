@@ -482,6 +482,28 @@ cursor, so their throughputs add (~1.6x over either device alone here, and the
 split self-balances to whichever device is faster). `--cpu-pbkdf2` forces the
 CPU-only path.
 
+### GPU secp256k1 (experimental)
+
+For secp256k1 chains (Ethereum, Bitcoin, Cosmos, …) the cost is dominated by
+elliptic-curve scalar multiplication, not PBKDF2. `secp256k1.metal` implements
+256-bit field arithmetic and fixed-base `k*G` on the GPU. Measured on this M5:
+
+- **GPU `k*G`: ~96,000 /sec**
+- CPU `k*G` (one core, OpenSSL): ~7,300 /sec (~13x slower per core)
+
+The scalar multiply returns the Jacobian point; the single modular inverse
+(affine conversion) is done on the CPU. Two subcommands validate it against
+OpenSSL and are worth running after any change to the Metal field code:
+
+```sh
+./bloodhound fe-selftest  --count 4096   # field arithmetic vs OpenSSL BN
+./bloodhound secp-selftest --count 200000 # full k*G vs OpenSSL, with timings
+```
+
+Wiring this into the `target`/`anagram` derivation hot path (so secp chains
+derive on the GPU) is the next step; today those chains still derive keys on the
+CPU.
+
 Seed-derivation estimates below use the ~19,000 seeds/sec hybrid rate:
 
 - 3 unknown words (9 words fixed):
