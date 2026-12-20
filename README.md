@@ -78,7 +78,7 @@ Candidates are an ordered list (`0` to `total-1`; see `--info`).
 - `--count N` — test `N` candidates from there.
 - `--limit N` (scan) — stop after `N` valid matches.
 
-Example: `--start 0 --count 1000000` tests the first 1,000,000 guesses; the next shard is `--start 1000000 --count 1000000`. `run_shards.sh` / `run_forever.sh` automate this with checkpoints.
+Example: `--start 0 --count 1000000` tests the first 1,000,000 guesses; the next shard is `--start 1000000 --count 1000000`.
 
 ### Chains
 
