@@ -38,6 +38,23 @@ default derivation paths:
 EVM chains (Ethereum, BNB Smart Chain, Polygon, Arbitrum, Optimism, Base, etc.)
 share the `0x...` address and derivation path.
 
+## Wordlists
+
+By default the tool loads `english.txt` from the directory containing the
+executable. Pass `--wordlist PATH` to use any other 2048-word BIP-39 wordlist
+for every mode (scan, target, generate, derive/check, anagram). The official
+wordlists from [bitcoin/bips](https://github.com/bitcoin/bips/tree/master/bip-0039)
+(`english`, `spanish`, `french`, `italian`, `portuguese`, `czech`, `japanese`,
+`korean`, `chinese_simplified`, `chinese_traditional`) all have 2048 words.
+Word lookups accept a word in either Unicode normalization (the official
+wordlists are distributed in NFD; the tool indexes both forms).
+
+```sh
+./bloodhound check --phrase "abandon ... about"                      # default (english)
+./bloodhound check --phrase "ábaco ..." --wordlist spanish.txt    # any wordlist
+./bloodhound generate --words 12 --wordlist spanish.txt --count 5
+```
+
 ## How templates and counters work
 
 - **12 words**: 128-bit entropy + 4-bit checksum.
@@ -474,6 +491,7 @@ device-selection option or one VM per GPU.
 --capacity N       checksum-match buffer size (auto by default)
 --threads N        GPU grid threads (default 65536)
 --cpu-pbkdf2       target mode: derive seeds on CPU instead of Metal GPU
+--wordlist PATH    use PATH instead of <exe-dir>/english.txt (default)
 --quiet            suppress progress/statistics lines
 --info             print the template's candidate count and exit
 --words 12|24      generate: word count (required)

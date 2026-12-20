@@ -88,20 +88,75 @@ struct SeedSlot {
 static std::vector<std::string> g_words;
 static std::unordered_map<std::string, int> g_index;
 
-static bool load_wordlist(const char *argv0) {
-    std::string exe = argv0 ? argv0 : ".";
-    size_t slash = exe.find_last_of('/');
-    std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-    std::string path = dir + "/english.txt";
-    std::ifstream f(path);
+// Canonical NFC form for the accented letters used in BIP-39 wordlists. The
+// official wordlists are distributed in NFD (e.g. "a" + U+0301); recompose the
+// common base+combining sequences so word lookups succeed regardless of how a
+// word was typed.
+static std::string to_nfc(const std::string &s) {
+    struct Comp { unsigned char base; unsigned char cc; const char *repl; };
+    static const Comp comp[] = {
+        {'a', 0x81, "\xc3\xa1"}, // á
+        {'e', 0x81, "\xc3\xa9"}, // é
+        {'i', 0x81, "\xc3\xad"}, // í
+        {'o', 0x81, "\xc3\xb3"}, // ó
+        {'u', 0x81, "\xc3\xba"}, // ú
+        {'n', 0x83, "\xc3\xb1"}, // ñ
+        {'u', 0x83, "\xc3\xbc"}, // ü
+        {'c', 0x81, "\xc3\xa7"}, // ç
+        {'y', 0x81, "\xc3\xbd"}, // ý
+        {'a', 0x80, "\xc3\xa0"}, // à
+        {'e', 0x80, "\xc3\xa8"}, // è
+        {'i', 0x80, "\xc3\xac"}, // ì
+        {'o', 0x80, "\xc3\xb4"}, // ô
+        {'u', 0x80, "\xc3\xb9"}, // ù
+        {'s', 0x83, "\xc3\x9f"}, // ß
+        {'y', 0x80, "\xc3\xbf"}, // ÿ
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80 && i + 2 < s.size() && (unsigned char)s[i + 1] == 0xCC) {
+            unsigned char m = (unsigned char)s[i + 2];
+            if (m >= 0x80 && m <= 0xBF) {
+                bool matched = false;
+                for (const Comp &p : comp) {
+                    if (p.base == c && p.cc == m) {
+                        out += p.repl;
+                        i += 2;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+static bool load_wordlist(const char *argv0, const std::string &path) {
+    std::string p = path;
+    if (p.empty()) {
+        std::string exe = argv0 ? argv0 : ".";
+        size_t slash = exe.find_last_of('/');
+        std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
+        p = dir + "/english.txt";
+    }
+    std::ifstream f(p);
     if (!f) {
-        std::cerr << "Cannot open wordlist: " << path << "\n";
+        std::cerr << "Cannot open wordlist: " << p << "\n";
         return false;
     }
     std::string w;
     while (f >> w) {
-        g_index[w] = (int)g_words.size();
-        g_words.push_back(w);
+        std::string n = to_nfc(w);
+        if (g_index.find(n) == g_index.end()) {
+            g_index[n] = (int)g_words.size();
+            g_words.push_back(n);
+        }
+        g_index[w] = g_index[n];  // also index the raw (NFD) form
     }
     if (g_words.size() != 2048) {
         std::cerr << "Wordlist has " << g_words.size() << " words, expected 2048\n";
@@ -1471,6 +1526,7 @@ struct Options {
     std::string xpub;   // target: match against an account extended public key
     uint32_t gap = 0;   // target: also try address indices 0..gap (last path element)
     bool gpu_secp = false; // target: derive secp256k1 keys on the GPU (batched EC)
+    std::string wordlist;  // --wordlist PATH: use PATH instead of <exe-dir>/english.txt
 };
 
 static void usage(const char *argv0) {
@@ -1511,6 +1567,9 @@ static void usage(const char *argv0) {
         << "  --threads N        threads in grid (default 65536)\n"
         << "  --cpu-pbkdf2       target mode: force the pure-CPU derivation path\n"
         << "                     (secp256k1 chains default to GPU EC + CPU PBKDF2)\n"
+        << "  --wordlist PATH    use PATH instead of <exe-dir>/english.txt\n"
+        << "                     (any 2048-word BIP-39 wordlist, e.g. spanish/french/...\n"
+        << "                     from https://github.com/bitcoin/bips under bip-0039/)\n"
         << "  --gpu-secp         deprecated no-op: the GPU secp path is now default\n"
         << "  --quiet            suppress progress lines\n"
         << "  --info             print the template's candidate count and exit\n";
@@ -1618,8 +1677,9 @@ static int classify_token(const std::string &t, std::vector<uint16_t> &list,
         for (char c : t) {
             if (c == '*') rpat += ".*";
             else if (c == '?') rpat += '.';
-            else if (std::isalnum((unsigned char)c)) rpat += c; // wordlist is [a-z]
-            else { rpat += '\\'; rpat += c; }                   // escape anything else
+            else if (std::isalnum((unsigned char)c)) rpat += c;
+            else if (std::strchr("\\.^$+()[]{}", c)) { rpat += '\\'; rpat += c; }
+            else rpat += c;  // other literal characters (e.g. accented letters)
         }
         try {
             std::regex rx(rpat, std::regex::ECMAScript);
@@ -1628,7 +1688,7 @@ static int classify_token(const std::string &t, std::vector<uint16_t> &list,
     }
 
     auto it = g_index.find(t);
-    if (it == g_index.end()) { msg = "not a BIP-39 English word: " + t; return -1; }
+    if (it == g_index.end()) { msg = "not a BIP-39 word in list: " + t; return -1; }
     widx = it->second;
     return 2;
 }
@@ -2623,7 +2683,17 @@ static bool gpu_secp_addresses(GpuSecp &gpu, const unsigned char *seeds, size_t 
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (!load_wordlist(argv[0])) return 1;
+        // Pre-scan for --wordlist so the wordlist can be loaded before option parsing.
+        std::string wlpath;
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--wordlist") {
+                if (i + 1 < argc) wlpath = argv[++i];
+            } else if (a.rfind("--wordlist=", 0) == 0) {
+                wlpath = a.substr(11);
+            }
+        }
+        if (!load_wordlist(argv[0], wlpath)) return 1;
 
         Options opt;
         if (argc < 2) { usage(argv[0]); return 2; }
@@ -2671,7 +2741,9 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 opt.word_count = (int)v;
-            } else if (a == "--template") opt.tmpl = need("--template");
+            } else if (a == "--wordlist") opt.wordlist = need("--wordlist");
+            else if (a.rfind("--wordlist=", 0) == 0) opt.wordlist = a.substr(11);
+            else if (a == "--template") opt.tmpl = need("--template");
             else if (a == "--bag") opt.bag = need("--bag");
             else if (a == "--xpub") opt.xpub = need("--xpub");
             else if (a == "--gap") opt.gap = (uint32_t)need_u64("--gap");
