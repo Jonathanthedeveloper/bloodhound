@@ -1,11 +1,46 @@
-# Bloodhound — multi-chain BIP-39 recovery tool
+<p align="center">
+  <img src="logo.webp" alt="Bloodhound logo" width="180" />
+</p>
+
+<p align="center">Multi-chain BIP-39 recovery, one fast CLI.</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#contributing">Contributing</a> ·
+  <a href="#license">License</a>
+</p>
+
+# Bloodhound
 
 Bloodhound is a reusable 12-word and 24-word BIP-39 solver with a Metal GPU checksum scanner,
 hybrid GPU+CPU PBKDF2 seed derivation, and a multi-chain address matcher. No phrase or
 missing positions are hardcoded: pass any template with `?` where words are
 unknown.
 
-## Supported chains
+## What you get
+
+- **Template solver.** Recover a phrase from partial words using `?` blanks, glob, regex, fuzzy, and list masks.
+- **Checksum scan.** Enumerate every BIP-39 checksum-valid completion of a template on the GPU.
+- **Seed derivation.** Hybrid Metal + CPU PBKDF2-HMAC-SHA512, with a CPU-only fallback (`--cpu-pbkdf2`).
+- **Address matching.** Match derived addresses or account xpubs across 22 chains, including EVM, Bitcoin, Solana, Cosmos, and more.
+- **Anagram recovery.** Reorder a known bag of words when you have the words but not the order.
+- **Resumable shards.** Long-running scripts checkpoint progress and split work across machines.
+- **Bundle of wordlists.** English, Spanish, French, Italian, Portuguese, Czech, Japanese, Korean, and Chinese wordlists live in `wordlists/`.
+
+## Install
+
+```sh
+./build.sh
+```
+
+Requires Xcode command-line tools, Homebrew `openssl@3` and `libsodium`.
+The Metal kernels (`sha256_scan.metal` and `secp256k1.metal`) are compiled at runtime.
+Run `./bloodhound --help` for the built-in usage summary.
+
+## Documentation
+
+### Supported chains
 
 The chain is auto-detected from the target address. Supported chains and their
 default derivation paths:
@@ -38,18 +73,18 @@ default derivation paths:
 EVM chains (Ethereum, BNB Smart Chain, Polygon, Arbitrum, Optimism, Base, etc.)
 share the `0x...` address and derivation path.
 
-## Wordlists
+### Wordlists
 
-By default the tool loads `english.txt` from the directory containing the
-executable. Pass `--wordlist NAME` to use one of the other bundled wordlists
-(e.g. `spanish`, `french`, `italian`, `portuguese`, `czech`, `japanese`,
-`korean`, `chinese_simplified`, `chinese_traditional`) or `--wordlist PATH`
-to use any other 2048-word BIP-39 wordlist file (e.g. from
+By default the tool loads `english.txt` from the `wordlists/` folder next
+to the executable. Pass `--wordlist NAME` to use one of the other bundled
+wordlists (e.g. `spanish`, `french`, `italian`, `portuguese`, `czech`,
+`japanese`, `korean`, `chinese_simplified`, `chinese_traditional`) or
+`--wordlist PATH` to use any other 2048-word BIP-39 wordlist file (e.g. from
 [bitcoin/bips](https://github.com/bitcoin/bips/tree/master/bip-0039)).
-The wordlists are bundled next to the executable, so a bare name resolves
-wherever the tool is invoked from. Word lookups accept a word in either
-Unicode normalization (the official wordlists are distributed in NFD; the
-tool indexes both forms).
+The wordlists are bundled in the `wordlists/` folder next to the executable,
+so a bare name resolves wherever the tool is invoked from. Word lookups
+accept a word in either Unicode normalization (the official wordlists are
+distributed in NFD; the tool indexes both forms).
 
 ```sh
 ./bloodhound check --phrase "abandon ... about"        # default (english)
@@ -57,7 +92,7 @@ tool indexes both forms).
 ./bloodhound generate --words 12 --wordlist spanish --count 5
 ```
 
-## How templates and counters work
+### How templates and counters work
 
 - **12 words**: 128-bit entropy + 4-bit checksum.
 - **24 words**: 256-bit entropy + 8-bit checksum.
@@ -100,20 +135,7 @@ Mask examples:
   --template 'easy [fashion|fabric|face] knock arctic eye magnet fatigue various evolve calm inflict give'
 ```
 
-## Build
-
-```sh
-./build.sh
-```
-
-Requires Xcode command-line tools, Homebrew `openssl@3` and `libsodium`.
-The Metal kernel is compiled at runtime from `sha256_scan.metal`.
-
-Run `./bloodhound --help` for the built-in summary.
-
----
-
-## `target` — match an address from a phrase template
+### `target` — match an address from a phrase template
 
 ```sh
 ./bloodhound target \
@@ -133,7 +155,7 @@ SHA-512. Both devices run at once and the split self-balances to whichever is
 faster. Pass `--cpu-pbkdf2` to force the CPU-only path (useful for comparison or
 fallback).
 
-### Examples
+#### Examples
 
 ```sh
 # Solana (auto-detected)
@@ -160,7 +182,7 @@ fallback).
 Exit status: `0` match found; `1` no match in the scanned range (or invalid
 template/checksum when all words are fixed); `2` bad arguments.
 
-### Overrides
+#### Overrides
 
 ```sh
 --chain NAME           force the chain (see --help for names)
@@ -193,7 +215,7 @@ left the search finishes in seconds; with 3 blanks it takes minutes to hours.
 
 ---
 
-## `scan` — list checksum-valid phrases matching a template
+### `scan` — list checksum-valid phrases matching a template
 
 `scan` uses only the Metal checksum scanner and does not derive keys or check
 any address. It prints every checksum-valid completion:
@@ -230,12 +252,12 @@ stdout).
 
 ---
 
-## xpub matching and the gap limit
+### xpub matching and the gap limit
 
 Two `target`-mode options help when you know *where* funds are but not the exact
 address.
 
-### `--xpub` — match against an account extended public key
+#### `--xpub` — match against an account extended public key
 
 If you have your account's extended public key (xpub) but lost words of the
 mnemonic, match seeds directly against it — no individual address needed. Each
@@ -257,7 +279,7 @@ public key), so a single xpub covers every address under that account.
 - `derive` prints a phrase's `account-xpub (m/44'/<coin>'/0')` line, handy for
   testing and for exporting your own xpub.
 
-### `--gap N` — sweep unknown address indices
+#### `--gap N` — sweep unknown address indices
 
 When you know the right seed/template and chain but not which address index holds
 the funds, `--gap N` also derives the last path element at indices `0..N` and
@@ -274,7 +296,7 @@ index multiplies the per-candidate derivation work, so keep the gap modest.
 
 ---
 
-## `anagram` — recover a phrase whose words are known but the order is not
+### `anagram` — recover a phrase whose words are known but the order is not
 
 Use this when you have the right words but the order is scrambled (a shuffled
 paper backup, word magnets, a jumbled list). BIP-39 is order-sensitive, so each
@@ -309,7 +331,7 @@ can with `--template`.
 
 ---
 
-## `generate` — brute-force checksum-valid BIP-39 phrases
+### `generate` — brute-force checksum-valid BIP-39 phrases
 
 `generate` enumerates entropy counters and emits checksum-valid 12- or 24-word
 BIP-39 phrases. It does not use a template.
@@ -340,7 +362,7 @@ Default `--count` is 10. `--limit N` also caps the number of printed phrases,
 `--seconds S` caps runtime, and `--quiet` suppresses the summary statistics
 line on stderr.
 
-### Run forever
+#### Run forever
 
 Pass `--forever` (alias `--infinite`) to keep generating until you stop it with
 Ctrl-C, a write error, or an explicit `--seconds S`:
@@ -368,7 +390,7 @@ or CSPRNG.
 
 ---
 
-## `check` and `derive` — inspect a complete phrase
+### `check` and `derive` — inspect a complete phrase
 
 ```sh
 ./bloodhound check  --phrase "<12 or 24 words>"
@@ -402,7 +424,7 @@ privhex: 37df573b3ac4ad5b522e064e25b63ea16bcbe79d449e81a0268d1047948bb445
 
 ---
 
-## Long-running / resumable target search
+### Long-running / resumable target search
 
 ```sh
 ./run_forever.sh <ADDRESS> '<12 or 24-word template with ?>' [START] [END] [CHUNK] [OUTDIR]
@@ -435,7 +457,7 @@ SOLVER_ARGS='--chain sui' \
 Other `SOLVER_ARGS` examples: `--cpu-pbkdf2`, `--path "m/44'/501'/1'/0'"`,
 `--address-type p2pkh`, `--seconds 3600`.
 
-### Splitting a search across machines
+#### Splitting a search across machines
 
 Every range is disjoint, so you can shard the counter space across machines or
 terminals. Point each shard at its own output directory:
@@ -476,7 +498,7 @@ device-selection option or one VM per GPU.
 
 ---
 
-## Options reference
+### Options reference
 
 ```text
 --template STR     12- or 24-word template; ?/_/* mark unknown words (required for scan/target)
@@ -493,7 +515,7 @@ device-selection option or one VM per GPU.
 --capacity N       checksum-match buffer size (auto by default)
 --threads N        GPU grid threads (default 65536)
 --cpu-pbkdf2       target mode: derive seeds on CPU instead of Metal GPU
---wordlist PATH    use PATH instead of <exe-dir>/english.txt (default)
+--wordlist PATH    use PATH instead of <exe-dir>/wordlists/english.txt (default)
 --quiet            suppress progress/statistics lines
 --info             print the template's candidate count and exit
 --words 12|24      generate: word count (required)
@@ -506,7 +528,7 @@ Mode aliases: `generate` and `gen` are equivalent.
 
 ---
 
-## Performance and estimates
+### Performance and estimates
 
 Measured on this Apple M5 (10-core CPU/GPU, 16 GB):
 
@@ -526,7 +548,7 @@ cursor, so their throughputs add (~1.6x over either device alone here, and the
 split self-balances to whichever device is faster). `--cpu-pbkdf2` forces the
 CPU-only path.
 
-### GPU secp256k1 (experimental)
+#### GPU secp256k1 (experimental)
 
 For secp256k1 chains (Ethereum, Bitcoin, Cosmos, …) the cost is dominated by
 elliptic-curve scalar multiplication, not PBKDF2. `secp256k1.metal` implements
@@ -603,7 +625,7 @@ clues/guesses makes it fast; without enough fixed words, split disjoint
 `--start`/`--count` ranges across many machines (or use `run_forever.sh` with
 checkpointing).
 
-### Hardware needed for a 5-minute sweep
+#### Hardware needed for a 5-minute sweep
 
 The current 359,396,812,320-candidate masked search is:
 
@@ -655,3 +677,13 @@ Notes:
   `generate` only guarantee BIP-39 checksum validity.
 - `run_forever.sh` uses the default hybrid path unless you pass `--cpu-pbkdf2`
   in `SOLVER_ARGS`.
+
+## Contributing
+
+Small, focused fixes are welcome. Build with `./build.sh`, run `./bloodhound --help`,
+and verify the Metal field code with `./bloodhound secp-selftest --count 200000`
+before opening a pull request.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

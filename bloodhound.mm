@@ -142,9 +142,10 @@ static bool load_wordlist(const char *argv0, const std::string &path) {
         std::string exe = argv0 ? argv0 : ".";
         size_t slash = exe.find_last_of('/');
         std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-        p = dir + "/english.txt";
+        p = dir + "/wordlists/english.txt";
     } else if (p.find('/') == std::string::npos) {
-        // Bare name (e.g. "spanish"): look next to the executable.
+        // Bare name (e.g. "spanish"): look next to the executable, then in
+        // the bundled wordlists/ folder next to the executable.
         std::string exe = argv0 ? argv0 : ".";
         size_t slash = exe.find_last_of('/');
         std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
@@ -156,6 +157,16 @@ static bool load_wordlist(const char *argv0, const std::string &path) {
             std::string cand2 = dir + "/" + p + ".txt";
             std::ifstream f2(cand2);
             if (f2) p = cand2;
+        }
+        if (p.find('/') == std::string::npos) {
+            std::string cand3 = dir + "/wordlists/" + p;
+            std::ifstream f3(cand3);
+            if (f3) { p = cand3; }
+            else {
+                std::string cand4 = dir + "/wordlists/" + p + ".txt";
+                std::ifstream f4(cand4);
+                if (f4) p = cand4;
+            }
         }
     }
     std::ifstream f(p);
@@ -1581,9 +1592,9 @@ static void usage(const char *argv0) {
         << "  --threads N        threads in grid (default 65536)\n"
         << "  --cpu-pbkdf2       target mode: force the pure-CPU derivation path\n"
         << "                     (secp256k1 chains default to GPU EC + CPU PBKDF2)\n"
-        << "  --wordlist PATH    use PATH instead of <exe-dir>/english.txt\n"
+        << "  --wordlist PATH    use PATH instead of <exe-dir>/wordlists/english.txt\n"
         << "                     (bare language names also work, e.g. --wordlist spanish;\n"
-        << "                     the wordlists are bundled next to the executable) or any\n"
+        << "                     the wordlists are bundled in <exe-dir>/wordlists) or any\n"
         << "                     2048-word BIP-39 wordlist file) from\n"
         << "                     https://github.com/bitcoin/bips under bip-0039/\n"
         << "  --gpu-secp         deprecated no-op: the GPU secp path is now default\n"
