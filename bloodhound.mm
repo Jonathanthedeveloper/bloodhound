@@ -6,8 +6,13 @@
 // Scan:  ./bloodhound scan --template "<12 or 24 words, ? for blanks>" --limit 10
 // Match: ./bloodhound target --target <ADDRESS> --template "<12 or 24 words, ? for blanks>"
 
+#if defined(__APPLE__) && defined(BLOODHOUND_USE_METAL)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#define BLOODHOUND_HAS_METAL 1
+#else
+#define BLOODHOUND_HAS_METAL 0
+#endif
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -27,11 +32,12 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#if defined(__APPLE__)
 #include <pthread.h>
 #include <sys/qos.h>
+#endif
 #include <iomanip>
 #include <iostream>
-#include <algorithm>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -2759,13 +2765,6 @@ int main(int argc, char **argv) {
                 } else {
                     opt.phrase = val;
                 }
-            } else if (a == "--word-count" || a == "--size") {
-                uint64_t v = need_u64("--word-count");
-                if (v != 12 && v != 24) {
-                    std::cerr << "--word-count must be 12 or 24\n";
-                    return 2;
-                }
-                opt.word_count = (int)v;
             } else if (a == "--wordlist") opt.wordlist = need("--wordlist");
             else if (a.rfind("--wordlist=", 0) == 0) opt.wordlist = a.substr(11);
             else if (a == "--template") opt.tmpl = need("--template");
