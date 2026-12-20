@@ -88,8 +88,8 @@ private:
 BackendCaps cpu_caps() {
     BackendCaps c;
     c.checksum_scan = true;
-    c.pbkdf2 = true;
-    c.secp256k1 = true;
+    c.pbkdf2 = false;     // host path uses mnemonic_to_seed directly
+    c.secp256k1 = false;  // host path uses OpenSSL per-candidate derivation
     c.name = "cpu";
     return c;
 }

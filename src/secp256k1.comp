@@ -1,0 +1,308 @@
+#version 450
+#extension GL_ARB_gpu_shader_int64 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// secp256k1 field + EC arithmetic for Vulkan compute (software, 8x32-bit
+// limbs). Exact algorithmic mirror of secp256k1.metal. Output Jacobian points
+// are written as 24 little-endian limbs (X[8], Y[8], Z[8]) and converted to
+// big-endian bytes by the host. Not constant-time (recovery tool, not a wallet).
+
+const uint SECP_P[8] = uint[8](
+    0xFFFFFC2Fu, 0xFFFFFFFEu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu
+);
+
+layout(std430, binding = 0) readonly buffer ScalarsBuf {
+    uint scalars[]; // n * 8 little-endian limbs
+};
+layout(std430, binding = 1) writeonly buffer OutBuf {
+    uint outv[]; // n * 24 little-endian limbs (X||Y||Z)
+};
+layout(std430, binding = 2) readonly buffer CountBuf {
+    uint count;
+};
+layout(std430, binding = 3) readonly buffer TableBuf {
+    uint table[]; // 64*16 entries of X[8]||Y[8]
+};
+
+void fe_copy(out uint r[8], in uint a[8]) {
+    for (uint i = 0u; i < 8u; ++i) r[i] = a[i];
+}
+void fe_zero(out uint r[8]) {
+    for (uint i = 0u; i < 8u; ++i) r[i] = 0u;
+}
+void fe_one(out uint r[8]) {
+    r[0] = 1u;
+    for (uint i = 1u; i < 8u; ++i) r[i] = 0u;
+}
+bool fe_is_zero(in uint a[8]) {
+    uint x = 0u;
+    for (uint i = 0u; i < 8u; ++i) x |= a[i];
+    return x == 0u;
+}
+bool fe_eq(in uint a[8], in uint b[8]) {
+    uint x = 0u;
+    for (uint i = 0u; i < 8u; ++i) x |= (a[i] ^ b[i]);
+    return x == 0u;
+}
+bool fe_ge_p(in uint a[8]) {
+    for (int i = 7; i >= 0; --i) {
+        if (a[i] > SECP_P[i]) return true;
+        if (a[i] < SECP_P[i]) return false;
+    }
+    return true; // equal
+}
+void fe_sub_p(inout uint a[8]) {
+    uint64_t borrow = uint64_t(0);
+    for (uint i = 0u; i < 8u; ++i) {
+        uint64_t t = uint64_t(a[i]) - uint64_t(SECP_P[i]) - borrow;
+        a[i] = uint(t);
+        borrow = (t >> 63) & uint64_t(1);
+    }
+}
+void fe_add(out uint r[8], in uint a[8], in uint b[8]) {
+    uint64_t carry = uint64_t(0);
+    for (uint i = 0u; i < 8u; ++i) {
+        uint64_t t = uint64_t(a[i]) + uint64_t(b[i]) + carry;
+        r[i] = uint(t);
+        carry = t >> 32;
+    }
+    if (carry != uint64_t(0) || fe_ge_p(r)) fe_sub_p(r);
+}
+void fe_sub(out uint r[8], in uint a[8], in uint b[8]) {
+    uint64_t borrow = uint64_t(0);
+    for (uint i = 0u; i < 8u; ++i) {
+        uint64_t t = uint64_t(a[i]) - uint64_t(b[i]) - borrow;
+        r[i] = uint(t);
+        borrow = (t >> 63) & uint64_t(1);
+    }
+    if (borrow != uint64_t(0)) {
+        uint64_t carry = uint64_t(0);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint64_t t = uint64_t(r[i]) + uint64_t(SECP_P[i]) + carry;
+            r[i] = uint(t);
+            carry = t >> 32;
+        }
+    }
+}
+
+// Reduce a 16-limb (512-bit) product modulo p, using 2^256 == 2^32 + 977 (mod p).
+void fe_reduce(in uint prod[16], out uint r[8]) {
+    uint acc[10];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = prod[i];
+    acc[8] = 0u;
+    acc[9] = 0u;
+
+    uint64_t carry = uint64_t(0);
+    for (uint k = 0u; k < 8u; ++k) {
+        uint64_t t = uint64_t(acc[k]) + uint64_t(prod[8u + k]) * uint64_t(977) + carry;
+        acc[k] = uint(t);
+        carry = t >> 32;
+    }
+    acc[8] = uint(carry);
+
+    carry = uint64_t(0);
+    for (uint k = 0u; k < 8u; ++k) {
+        uint64_t t = uint64_t(acc[k + 1u]) + uint64_t(prod[8u + k]) + carry;
+        acc[k + 1u] = uint(t);
+        carry = t >> 32;
+    }
+    acc[9] = uint(carry);
+
+    uint64_t hi = uint64_t(acc[8]) | (uint64_t(acc[9]) << 32);
+    acc[8] = 0u;
+    acc[9] = 0u;
+
+    uint64_t p0 = uint64_t(977) * hi;
+    uint64_t t = uint64_t(acc[0]) + (p0 & uint64_t(0xffffffffu));
+    acc[0] = uint(t);
+    carry = (t >> 32) + (p0 >> 32);
+    for (uint k = 1u; k < 10u; ++k) {
+        t = uint64_t(acc[k]) + carry;
+        acc[k] = uint(t);
+        carry = t >> 32;
+    }
+    t = uint64_t(acc[1]) + (hi & uint64_t(0xffffffffu));
+    acc[1] = uint(t);
+    carry = (t >> 32) + (hi >> 32);
+    for (uint k = 2u; k < 10u; ++k) {
+        t = uint64_t(acc[k]) + carry;
+        acc[k] = uint(t);
+        carry = t >> 32;
+    }
+
+    if (acc[8] != 0u) {
+        uint h = acc[8];
+        acc[8] = 0u;
+        t = uint64_t(acc[0]) + uint64_t(h) * uint64_t(0x3D1u);
+        acc[0] = uint(t);
+        carry = t >> 32;
+        t = uint64_t(acc[1]) + uint64_t(h) + carry;
+        acc[1] = uint(t);
+        carry = t >> 32;
+        for (uint k = 2u; k < 8u; ++k) {
+            t = uint64_t(acc[k]) + carry;
+            acc[k] = uint(t);
+            carry = t >> 32;
+        }
+    }
+
+    for (uint i = 0u; i < 8u; ++i) r[i] = acc[i];
+    if (fe_ge_p(r)) fe_sub_p(r);
+}
+
+void fe_mul(out uint r[8], in uint a[8], in uint b[8]) {
+    uint prod[16];
+    uint64_t lo = uint64_t(0);
+    uint64_t hi = uint64_t(0);
+    for (uint col = 0u; col < 15u; ++col) {
+        uint i0 = (col <= 7u) ? 0u : (col - 7u);
+        uint i1 = (col <= 7u) ? col : 7u;
+        for (uint i = i0; i <= i1; ++i) {
+            uint64_t m = uint64_t(a[i]) * uint64_t(b[col - i]);
+            uint64_t t = lo + m;
+            hi += (t < lo) ? uint64_t(1) : uint64_t(0);
+            lo = t;
+        }
+        prod[col] = uint(lo);
+        lo = (lo >> 32) | (hi << 32);
+        hi >>= 32;
+    }
+    prod[15] = uint(lo);
+    fe_reduce(prod, r);
+}
+void fe_sqr(out uint r[8], in uint a[8]) { fe_mul(r, a, a); }
+
+struct JPoint {
+    uint X[8];
+    uint Y[8];
+    uint Z[8];
+};
+
+void j_double_xyz(in uint PX[8], in uint PY[8], in uint PZ[8],
+                  out uint RX[8], out uint RY[8], out uint RZ[8]) {
+    if (fe_is_zero(PY) || fe_is_zero(PZ)) {
+        fe_zero(RX); fe_zero(RY); fe_zero(RZ);
+        return;
+    }
+    uint A[8], B[8], C[8], D[8], E[8], F[8], t1[8], t2[8];
+    fe_sqr(A, PX);
+    fe_sqr(B, PY);
+    fe_sqr(C, B);
+    fe_add(t1, PX, B);
+    fe_sqr(t1, t1);
+    fe_sub(t1, t1, A);
+    fe_sub(t1, t1, C);
+    fe_add(D, t1, t1);
+    fe_add(E, A, A);
+    fe_add(E, E, A);
+    fe_sqr(F, E);
+    fe_add(t1, D, D);
+    fe_sub(RX, F, t1);
+    fe_sub(t2, D, RX);
+    fe_mul(t2, E, t2);
+    fe_add(t1, C, C);
+    fe_add(t1, t1, t1);
+    fe_add(t1, t1, t1);
+    fe_sub(RY, t2, t1);
+    fe_mul(t1, PY, PZ);
+    fe_add(RZ, t1, t1);
+}
+
+// P = P + Q where Q is affine (qx,qy), P Jacobian. Handles infinity & doubling.
+void j_add_affine(inout JPoint P, in uint qx[8], in uint qy[8]) {
+    uint PX[8], PY[8], PZ[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        PX[i] = P.X[i];
+        PY[i] = P.Y[i];
+        PZ[i] = P.Z[i];
+    }
+    uint RX[8], RY[8], RZ[8];
+    if (fe_is_zero(PZ)) {
+        fe_copy(RX, qx);
+        fe_copy(RY, qy);
+        fe_one(RZ);
+        for (uint i = 0u; i < 8u; ++i) {
+            P.X[i] = RX[i];
+            P.Y[i] = RY[i];
+            P.Z[i] = RZ[i];
+        }
+        return;
+    }
+    uint Z1Z1[8], U2[8], S2[8], H[8], r_[8], HH[8], HHH[8], t1[8], t2[8];
+    fe_sqr(Z1Z1, PZ);
+    fe_mul(U2, qx, Z1Z1);
+    fe_mul(S2, qy, PZ);
+    fe_mul(S2, S2, Z1Z1);
+    if (fe_eq(U2, PX)) {
+        if (fe_eq(S2, PY)) {
+            j_double_xyz(PX, PY, PZ, RX, RY, RZ);
+        } else {
+            fe_zero(RX);
+            fe_zero(RY);
+            fe_zero(RZ);
+        }
+        for (uint i = 0u; i < 8u; ++i) {
+            P.X[i] = RX[i];
+            P.Y[i] = RY[i];
+            P.Z[i] = RZ[i];
+        }
+        return;
+    }
+    fe_sub(H, U2, PX);
+    fe_sub(r_, S2, PY);
+    fe_sqr(HH, H);
+    fe_mul(HHH, H, HH);
+    fe_mul(t1, PX, HH);
+    fe_sqr(RX, r_);
+    fe_sub(RX, RX, HHH);
+    fe_add(t2, t1, t1);
+    fe_sub(RX, RX, t2);
+    fe_sub(t2, t1, RX);
+    fe_mul(t2, r_, t2);
+    fe_mul(t1, PY, HHH);
+    fe_sub(RY, t2, t1);
+    fe_mul(RZ, PZ, H);
+    for (uint i = 0u; i < 8u; ++i) {
+        P.X[i] = RX[i];
+        P.Y[i] = RY[i];
+        P.Z[i] = RZ[i];
+    }
+}
+
+void scalar_mult_G_comb(in uint k[8], inout JPoint R) {
+    for (uint i = 0u; i < 8u; ++i) {
+        R.X[i] = 0u;
+        R.Y[i] = 0u;
+        R.Z[i] = 0u;
+    }
+    for (uint i = 0u; i < 64u; ++i) {
+        uint d = (k[i >> 3u] >> ((i & 7u) * 4u)) & 0xfu;
+        if (d == 0u) continue;
+        uint base = (i * 16u + d) * 16u;
+        uint tx[8], ty[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            tx[j] = table[base + j];
+            ty[j] = table[base + 8u + j];
+        }
+        j_add_affine(R, tx, ty);
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= count) return;
+    uint k[8];
+    uint in_base = gid * 8u;
+    for (uint i = 0u; i < 8u; ++i) k[i] = scalars[in_base + i];
+    JPoint R;
+    scalar_mult_G_comb(k, R);
+    uint out_base = gid * 24u;
+    for (uint i = 0u; i < 8u; ++i) {
+        outv[out_base + i] = R.X[i];
+        outv[out_base + 8u + i] = R.Y[i];
+        outv[out_base + 16u + i] = R.Z[i];
+    }
+}

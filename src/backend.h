@@ -62,6 +62,16 @@ public:
         return false;
     }
 
+    // Optional GPU batched secp256k1 k*G scalar multiplication using the comb
+    // table. Maps `n` 32-byte big-endian private keys to `n` 96-byte Jacobian
+    // points (X||Y||Z, 32 BE bytes each). Returns false if unsupported/failed.
+    virtual bool secp_scalarmult(const unsigned char* privs,
+                                 size_t n,
+                                 unsigned char* jac_out) {
+        (void)privs; (void)n; (void)jac_out;
+        return false;
+    }
+
     virtual std::string device_name() const { return caps().name; }
 };
 

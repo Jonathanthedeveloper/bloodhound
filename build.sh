@@ -34,7 +34,7 @@ fi
 
 clang++ -std=c++17 -O3 -Wall -Wextra -pedantic -pthread \
   src/bloodhound.mm src/metal_backend.mm src/opencl_backend.cpp \
-  src/vulkan_backend.cpp src/cpu_backend.cpp src/backend.cpp \
+  src/vulkan_backend.cpp src/cpu_backend.cpp src/backend.cpp src/secp_gpu.cpp \
   -o bloodhound \
   -framework Foundation -framework Metal $OPENCL_LIBS \
   $OPENSSL_CFLAGS $OPENSSL_LIBS $SODIUM_CFLAGS $SODIUM_LIBS \

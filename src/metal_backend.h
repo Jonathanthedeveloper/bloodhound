@@ -22,7 +22,6 @@ std::unique_ptr<ComputeBackend> create_metal_backend();
 }
 
 bool run_fe_selftest(const std::string &exe, int n);
-bool run_secp_selftest(const std::string &exe, int n);
 
 #if defined(__APPLE__) && defined(BLOODHOUND_USE_METAL) && BLOODHOUND_USE_METAL
 id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe);
@@ -163,8 +162,4 @@ struct GpuPbkdf2 {
 };
 
 
-bool gpu_secp_addresses(GpuSecp &gpu, const unsigned char *seeds, size_t n,
-                        const std::vector<PathStep> &path, ChainKind chain,
-                        AddrType addr_type, unsigned nthreads,
-                        std::vector<std::string> &out_addr);
 #endif

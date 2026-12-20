@@ -41,6 +41,7 @@ public:
                    uint64_t match_cap,
                    const std::vector<uint16_t>& cand_words) override {
         release_all();
+        exe_ = exe;
         std::string spv_path = find_asset_path(exe, "sha256_scan.spv");
         if (spv_path.empty()) {
             std::cerr << "Cannot open sha256_scan.spv (compile src/sha256_scan.comp with glslc/glslangValidator)\n";
@@ -242,9 +243,197 @@ public:
         return true;
     }
 
+    bool secp_scalarmult(const unsigned char* privs,
+                         size_t n,
+                         unsigned char* jac_out) override {
+        if (n == 0) return true;
+        if (!device_ || !queue_) return false;
+        if (!secp_pipe_ && !ensure_secp()) return false;
+        if (!secp_in_buf_ || n > secp_cap_) {
+            release_buf(secp_in_buf_, secp_in_mem_);
+            release_buf(secp_out_buf_, secp_out_mem_);
+            secp_cap_ = n;
+            if (!create_buf(secp_cap_ * 32, secp_in_buf_, secp_in_mem_)) return false;
+            if (!create_buf(secp_cap_ * 96, secp_out_buf_, secp_out_mem_)) return false;
+            if (!update_secp_descriptors()) return false;
+        }
+        std::vector<uint32_t> packed(n * 8);
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned char* p = privs + i * 32;
+            for (uint32_t limb = 0; limb < 8; ++limb) {
+                uint32_t off = (7u - limb) * 4u;
+                packed[i * 8 + limb] = ((uint32_t)p[off] << 24) |
+                                       ((uint32_t)p[off + 1] << 16) |
+                                       ((uint32_t)p[off + 2] << 8) |
+                                       (uint32_t)p[off + 3];
+            }
+        }
+        void* mapped = nullptr;
+        if (vkMapMemory(device_, secp_in_mem_, 0, n * 32, 0, &mapped) != VK_SUCCESS) return false;
+        memcpy(mapped, packed.data(), n * 32);
+        vkUnmapMemory(device_, secp_in_mem_);
+        uint32_t cnt = (uint32_t)n;
+        if (vkMapMemory(device_, secp_count_mem_, 0, sizeof(uint32_t), 0, &mapped) != VK_SUCCESS) return false;
+        memcpy(mapped, &cnt, sizeof(uint32_t));
+        vkUnmapMemory(device_, secp_count_mem_);
+
+        vkResetCommandBuffer(secp_cmdbuf_, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        vkBeginCommandBuffer(secp_cmdbuf_, &bi);
+        vkCmdBindPipeline(secp_cmdbuf_, VK_PIPELINE_BIND_POINT_COMPUTE, secp_pipe_);
+        vkCmdBindDescriptorSets(secp_cmdbuf_, VK_PIPELINE_BIND_POINT_COMPUTE, secp_pl_,
+                                0, 1, &secp_dset_, 0, nullptr);
+        const uint32_t local = 64u;
+        uint32_t groups = ((uint32_t)n + local - 1u) / local;
+        vkCmdDispatch(secp_cmdbuf_, groups, 1, 1);
+        vkEndCommandBuffer(secp_cmdbuf_);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &secp_cmdbuf_;
+        if (vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+        if (vkQueueWaitIdle(queue_) != VK_SUCCESS) return false;
+
+        if (vkMapMemory(device_, secp_out_mem_, 0, n * 96, 0, &mapped) != VK_SUCCESS) return false;
+        const uint32_t* w = (const uint32_t*)mapped;
+        for (size_t i = 0; i < n; ++i) {
+            for (uint32_t c = 0; c < 3u; ++c) {
+                for (uint32_t limb = 0; limb < 8u; ++limb) {
+                    uint32_t v = w[i * 24 + c * 8 + limb];
+                    unsigned char* q = jac_out + i * 96 + c * 32 + (7u - limb) * 4u;
+                    q[0] = (unsigned char)(v >> 24);
+                    q[1] = (unsigned char)(v >> 16);
+                    q[2] = (unsigned char)(v >> 8);
+                    q[3] = (unsigned char)v;
+                }
+            }
+        }
+        vkUnmapMemory(device_, secp_out_mem_);
+        return true;
+    }
+
     std::string device_name() const override { return dev_name_.empty() ? "Vulkan" : dev_name_; }
 
 private:
+    bool update_secp_descriptors() {
+        VkDescriptorBufferInfo bis[4]{
+            { secp_in_buf_, 0, secp_cap_ * 32 },
+            { secp_out_buf_, 0, secp_cap_ * 96 },
+            { secp_count_buf_, 0, sizeof(uint32_t) },
+            { secp_table_buf_, 0, (size_t)64 * 16 * 64 }
+        };
+        VkWriteDescriptorSet writes[4]{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = secp_dset_;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &bis[i];
+        }
+        vkUpdateDescriptorSets(device_, 4, writes, 0, nullptr);
+        return true;
+    }
+
+    bool ensure_secp() {
+        if (secp_pipe_) return true;
+        if (!device_ || !queue_ || !cmdpool_) return false;
+        std::string spv_path = find_asset_path(exe_.empty() ? "bloodhound" : exe_, "secp256k1.spv");
+        if (spv_path.empty()) {
+            std::cerr << "Cannot open secp256k1.spv (compile src/secp256k1.comp with glslc/glslangValidator)\n";
+            return false;
+        }
+        std::ifstream f(spv_path, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        size_t fsz = (size_t)f.tellg();
+        f.seekg(0);
+        std::vector<uint32_t> spv((fsz + 3) / 4);
+        f.read(reinterpret_cast<char*>(spv.data()), (std::streamsize)fsz);
+
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.codeSize = fsz;
+        smci.pCode = spv.data();
+        if (vkCreateShaderModule(device_, &smci, nullptr, &secp_shader_) != VK_SUCCESS) return false;
+
+        VkDescriptorSetLayoutBinding bindings[4]{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            bindings[i].binding = i;
+            bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[i].descriptorCount = 1;
+            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = 4;
+        dslci.pBindings = bindings;
+        if (vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &secp_dsl_) != VK_SUCCESS) return false;
+
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &secp_dsl_;
+        if (vkCreatePipelineLayout(device_, &plci, nullptr, &secp_pl_) != VK_SUCCESS) return false;
+
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = secp_shader_;
+        cpci.stage.pName = "main";
+        cpci.layout = secp_pl_;
+        if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &secp_pipe_) != VK_SUCCESS) {
+            std::cerr << "Vulkan secp compute pipeline creation failed\n";
+            return false;
+        }
+
+        if (!create_buf(sizeof(uint32_t), secp_count_buf_, secp_count_mem_)) return false;
+        if (!create_buf((size_t)64 * 16 * 64, secp_table_buf_, secp_table_mem_)) return false;
+        std::vector<unsigned char> tbl = build_comb_table();
+        std::vector<uint32_t> tbl_words(tbl.size() / 4);
+        for (size_t e = 0; e < (size_t)64 * 16; ++e) {
+            const unsigned char* eb = tbl.data() + e * 64;
+            for (int c = 0; c < 2; ++c) {
+                for (uint32_t limb = 0; limb < 8; ++limb) {
+                    const unsigned char* p = eb + c * 32 + (7u - limb) * 4u;
+                    tbl_words[e * 16 + c * 8 + limb] =
+                        ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                        ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+                }
+            }
+        }
+        void* mapped = nullptr;
+        if (vkMapMemory(device_, secp_table_mem_, 0, tbl_words.size() * sizeof(uint32_t), 0, &mapped) != VK_SUCCESS)
+            return false;
+        memcpy(mapped, tbl_words.data(), tbl_words.size() * sizeof(uint32_t));
+        vkUnmapMemory(device_, secp_table_mem_);
+
+        VkDescriptorPoolSize psz{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 };
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &psz;
+        if (vkCreateDescriptorPool(device_, &dpci, nullptr, &secp_dpool_) != VK_SUCCESS) return false;
+
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = secp_dpool_;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &secp_dsl_;
+        if (vkAllocateDescriptorSets(device_, &dsai, &secp_dset_) != VK_SUCCESS) return false;
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cmdpool_;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device_, &cbai, &secp_cmdbuf_) != VK_SUCCESS) return false;
+        return true;
+    }
+
     bool create_buf(size_t bytes, VkBuffer& buf, VkDeviceMemory& mem) {
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -272,6 +461,17 @@ private:
 
     void release_all() {
         if (device_) vkDeviceWaitIdle(device_);
+        release_buf(secp_out_buf_, secp_out_mem_);
+        release_buf(secp_in_buf_, secp_in_mem_);
+        release_buf(secp_table_buf_, secp_table_mem_);
+        release_buf(secp_count_buf_, secp_count_mem_);
+        secp_cmdbuf_ = VK_NULL_HANDLE;
+        if (secp_dpool_ && device_) { vkDestroyDescriptorPool(device_, secp_dpool_, nullptr); secp_dpool_ = VK_NULL_HANDLE; }
+        if (secp_pipe_ && device_) { vkDestroyPipeline(device_, secp_pipe_, nullptr); secp_pipe_ = VK_NULL_HANDLE; }
+        if (secp_pl_ && device_) { vkDestroyPipelineLayout(device_, secp_pl_, nullptr); secp_pl_ = VK_NULL_HANDLE; }
+        if (secp_dsl_ && device_) { vkDestroyDescriptorSetLayout(device_, secp_dsl_, nullptr); secp_dsl_ = VK_NULL_HANDLE; }
+        if (secp_shader_ && device_) { vkDestroyShaderModule(device_, secp_shader_, nullptr); secp_shader_ = VK_NULL_HANDLE; }
+        secp_cap_ = 0;
         release_buf(cand_buf_, cand_mem_);
         release_buf(match_buf_, match_mem_);
         release_buf(count_buf_, count_mem_);
@@ -305,9 +505,22 @@ private:
     VkBuffer match_buf_ = VK_NULL_HANDLE, cand_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory params_mem_ = VK_NULL_HANDLE, count_mem_ = VK_NULL_HANDLE;
     VkDeviceMemory match_mem_ = VK_NULL_HANDLE, cand_mem_ = VK_NULL_HANDLE;
+    VkShaderModule secp_shader_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout secp_dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout secp_pl_ = VK_NULL_HANDLE;
+    VkPipeline secp_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorPool secp_dpool_ = VK_NULL_HANDLE;
+    VkDescriptorSet secp_dset_ = VK_NULL_HANDLE;
+    VkCommandBuffer secp_cmdbuf_ = VK_NULL_HANDLE;
+    VkBuffer secp_in_buf_ = VK_NULL_HANDLE, secp_out_buf_ = VK_NULL_HANDLE;
+    VkBuffer secp_count_buf_ = VK_NULL_HANDLE, secp_table_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory secp_in_mem_ = VK_NULL_HANDLE, secp_out_mem_ = VK_NULL_HANDLE;
+    VkDeviceMemory secp_count_mem_ = VK_NULL_HANDLE, secp_table_mem_ = VK_NULL_HANDLE;
     uint64_t cap_ = 0;
+    size_t secp_cap_ = 0;
     uint32_t groups_ = 1;
     std::string dev_name_;
+    std::string exe_;
 };
 
 } // namespace
@@ -332,7 +545,7 @@ BackendCaps vulkan_caps() {
     BackendCaps c;
     c.checksum_scan = vulkan_available();
     c.pbkdf2 = false;     // CPU PBKDF2 fallback
-    c.secp256k1 = false;  // CPU secp256k1 fallback
+    c.secp256k1 = vulkan_available();
     c.name = "vulkan";
     return c;
 }

@@ -58,6 +58,7 @@
 #include "util.h"
 #include "backend.h"
 #include "metal_backend.h"
+#include "secp_gpu.h"
 
 
 
@@ -1680,14 +1681,6 @@ bool run_fe_selftest(const std::string &exe, int n) {
 #endif
 
 
-#if !BLOODHOUND_HAS_METAL
-bool run_secp_selftest(const std::string &exe, int n) {
-    (void)exe; (void)n;
-    std::cerr << "secp-selftest requires a Metal build (macOS).\n";
-    return false;
-}
-#endif
-
 int main(int argc, char **argv) {
 #if BLOODHOUND_HAS_METAL
     @autoreleasepool {
@@ -1780,7 +1773,7 @@ int main(int argc, char **argv) {
 
         if (opt.mode == "secp-selftest") {
             int n = (opt.count > 0) ? (int)std::min<uint64_t>(opt.count, 1u << 20) : 4096;
-            return run_secp_selftest(argv[0], n) ? 0 : 1;
+            return run_backend_secp_selftest(argv[0], opt.backend, n) ? 0 : 1;
         }
         if (opt.mode == "fe-selftest") {
             int n = (opt.count > 0) ? (int)std::min<uint64_t>(opt.count, 1u << 20) : 4096;
@@ -2201,132 +2194,167 @@ int main(int argc, char **argv) {
         if (count == 0) { std::cerr << "Nothing to scan\n"; return 2; }
 
         // GPU-accelerated secp256k1 derivation path. CPU filters candidates by
-        // checksum and runs PBKDF2 + CKD; the GPU batches all EC scalar
-        // multiplies. Only for secp256k1 chains matching a plain address.
-        // Default for secp256k1 target recovery: GPU PBKDF2-free hot path where
-        // the CPU cores checksum-filter + run PBKDF2/CKD and the GPU batches all
-        // EC scalar multiplies (comb kernel). Beats the CPU/hybrid paths ~2.3x.
-        // --cpu-pbkdf2 forces the pure-CPU fallback; ed25519 and --xpub always
-        // use the CPU/GPU-PBKDF2 consumer below.
-        bool secp_gpu_path = (effective_backend == "metal")
+        // checksum, runs BIP32 CKD and (optionally shared) PBKDF2; the active
+        // compute backend batches all EC scalar multiplies (comb kernel) and,
+        // when advertised by caps().pbkdf2, a share of the PBKDF2 work. Enabled
+        // for any backend with secp256k1 acceleration; --cpu-pbkdf2 forces the
+        // pure-CPU fallback and ed25519 / --xpub use the unified path below.
+        bool secp_gpu_path = active_caps.secp256k1
                              && !opt.cpu_pbkdf2 && opt.mode == "target"
                              && !target.is_xpub && !chain_is_ed25519(chain);
-#if !BLOODHOUND_HAS_METAL
-        secp_gpu_path = false; // no Metal backend in this build
-#endif
         if (secp_gpu_path) {
-#if BLOODHOUND_HAS_METAL
-            GpuSecp gpu;
-            if (!gpu.init(argv[0])) return 1;
-            GpuPbkdf2 pbk;
-            if (!pbk.init(argv[0])) return 1;
-            unsigned hw = std::thread::hardware_concurrency(); if (!hw) hw = 8;
-            const size_t CHUNK = 16384;
-            // Fraction of each window's PBKDF2 sent to the GPU; the CPU cores
-            // derive the rest concurrently. ~0.5 balances the two on the M5.
-            double GPU_FRAC = 0.5;
-            if (const char *e = getenv("BH_GPU_FRAC")) { double v = atof(e); if (v > 0 && v < 1) GPU_FRAC = v; }
-            int nwords = cfg.nwords;
-            std::vector<unsigned char> seeds; seeds.reserve(CHUNK * 64);
-            std::vector<uint64_t> ctrs; ctrs.reserve(CHUNK);
-            bool found = false;
-            std::string found_phrase; DerivedResult found_d; size_t found_path = 0;
-            auto t_begin = std::chrono::steady_clock::now();
-            uint64_t cs_matches = 0;
-            bool gpu_fail = false;
-            auto flush = [&]() {
-                size_t cnt = ctrs.size();
-                if (!cnt || found) { seeds.clear(); ctrs.clear(); return; }
-                for (size_t p = 0; p < paths.size() && !found; ++p) {
-                    std::vector<std::string> addr;
-                    if (!gpu_secp_addresses(gpu, seeds.data(), cnt, paths[p], chain, addr_type, hw, addr)) {
-                        gpu_fail = true; return;
-                    }
-                    for (size_t i = 0; i < cnt; ++i) {
-                        if (!addr[i].empty() && addr[i] == target.canonical) {
-                            unsigned char sd[64]; memcpy(sd, seeds.data() + i * 64, 64);
-                            DerivedResult d;
-                            derive_chain(sd, chain, addr_type, paths[p], path_strs[p], d);
-                            found = true; found_d = d; found_path = p;
-                            phrase_into(ctrs[i], cfg, found_phrase);
-                            break;
+            auto backend = bloodhound::create_backend(bloodhound::parse_backend(effective_backend));
+            if (!backend) {
+                std::cerr << "Failed to create backend '" << effective_backend << "'\n";
+                return 1;
+            }
+            if (!backend->init_scan(argv[0], opt.grid_threads, opt.tg_size, 256, {})) {
+                std::cerr << "Failed to initialize backend '" << effective_backend << "'\n";
+                return 1;
+            }
+            // Cheap preflight so a missing/broken GPU kernel (e.g. shader not
+            // compiled, driver quirk) falls back to the CPU path instead of
+            // aborting the search.
+            unsigned char probe_priv[32] = {0};
+            probe_priv[31] = 1;
+            unsigned char probe_jac[96], probe_x[32], probe_y[32];
+            unsigned char probe_pub[65];
+            size_t probe_len = 0;
+            bool probe_ok = backend->secp_scalarmult(probe_priv, 1, probe_jac)
+                            && jac_to_affine(probe_jac, probe_x, probe_y)
+                            && secp_pubkey(probe_priv, probe_pub, sizeof(probe_pub),
+                                           probe_len, false)
+                            && probe_len == 65
+                            && memcmp(probe_x, probe_pub + 1, 32) == 0
+                            && memcmp(probe_y, probe_pub + 33, 32) == 0;
+            std::string dev_name;
+            if (!probe_ok) {
+                std::cerr << "warning: backend '" << effective_backend
+                          << "' failed secp256k1 GPU preflight; falling back to CPU derivation\n";
+                secp_gpu_path = false;
+            } else {
+                dev_name = backend->device_name();
+                unsigned hw = std::thread::hardware_concurrency(); if (!hw) hw = 8;
+                const size_t CHUNK = 16384;
+                // Fraction of each window's PBKDF2 sent to the backend; the CPU
+                // cores derive the rest concurrently.
+                double GPU_FRAC = 0.5;
+                if (const char *e = getenv("BH_GPU_FRAC")) { double v = atof(e); if (v > 0 && v < 1) GPU_FRAC = v; }
+                int nwords = cfg.nwords;
+                std::vector<unsigned char> seeds; seeds.reserve(CHUNK * 64);
+                std::vector<uint64_t> ctrs; ctrs.reserve(CHUNK);
+                bool found = false;
+                std::string found_phrase; DerivedResult found_d; size_t found_path = 0;
+                auto t_begin = std::chrono::steady_clock::now();
+                uint64_t cs_matches = 0;
+                bool gpu_fail = false;
+                bool pbkdf2_offload = backend->caps().pbkdf2 && !opt.cpu_pbkdf2;
+                auto flush = [&]() {
+                    size_t cnt = ctrs.size();
+                    if (!cnt || found) { seeds.clear(); ctrs.clear(); return; }
+                    for (size_t p = 0; p < paths.size() && !found; ++p) {
+                        std::vector<std::string> addr;
+                        if (!gpu_secp_addresses(*backend, seeds.data(), cnt, paths[p], chain, addr_type, hw, addr)) {
+                            gpu_fail = true; return;
+                        }
+                        for (size_t i = 0; i < cnt; ++i) {
+                            if (!addr[i].empty() && addr[i] == target.canonical) {
+                                unsigned char sd[64]; memcpy(sd, seeds.data() + i * 64, 64);
+                                DerivedResult d;
+                                derive_chain(sd, chain, addr_type, paths[p], path_strs[p], d);
+                                found = true; found_d = d; found_path = p;
+                                phrase_into(ctrs[i], cfg, found_phrase);
+                                break;
+                            }
                         }
                     }
+                    seeds.clear(); ctrs.clear();
+                };
+                if (!opt.quiet) {
+                    std::cerr << "mode=target(gpu-secp) chain=" << chain_name(chain)
+                              << " unknowns=" << cfg.nvar << " search_space=" << count
+                              << " device=" << dev_name << "\n";
                 }
-                seeds.clear(); ctrs.clear();
-            };
-            if (!opt.quiet) {
-                std::cerr << "mode=target(gpu-secp) chain=" << chain_name(chain)
-                          << " unknowns=" << cfg.nvar << " search_space=" << count
-                          << " device=" << [[gpu.device name] UTF8String] << "\n";
-            }
-            // Each window of counters yields ~CHUNK checksum-valid phrases.
-            uint64_t cs_denom = 1ull << cfg.cs_bits;
-            uint64_t window = CHUNK * cs_denom;
-            for (uint64_t base = 0; base < count && !found && !gpu_fail; base += window) {
-                uint64_t wcount = std::min<uint64_t>(window, count - base);
-                // 1. Parallel checksum filter: collect valid (ctr, phrase) in
-                //    counter order (PBKDF2 deferred so GPU + CPU can share it).
-                std::vector<std::vector<uint64_t>> tctr(hw);
-                std::vector<std::vector<std::string>> tph(hw);
-                std::vector<std::thread> gens;
-                size_t per = (size_t)((wcount + hw - 1) / hw);
-                for (unsigned t = 0; t < hw; ++t) {
-                    size_t a = (size_t)t * per, bnd = std::min<size_t>((size_t)wcount, a + per);
-                    if (a >= bnd) break;
-                    gens.emplace_back([&, t, a, bnd]() {
-                        int idx[24];
-                        for (size_t j = a; j < bnd; ++j) {
-                            uint64_t ctr = opt.start + base + j;
-                            fill_idx(ctr, cfg, idx);
-                            if (!checksum_valid_idx(idx, nwords)) continue;
-                            std::string ph; ph.reserve(200);
-                            for (int i = 0; i < nwords; ++i) { if (i) ph.push_back(' '); ph += g_words[idx[i]]; }
-                            tctr[t].push_back(ctr);
-                            tph[t].push_back(std::move(ph));
-                        }
-                    });
-                }
-                for (auto &g : gens) g.join();
-                ctrs.clear();
-                std::vector<std::string> vph;
-                for (unsigned t = 0; t < hw; ++t)
-                    for (size_t i = 0; i < tctr[t].size(); ++i) {
-                        ctrs.push_back(tctr[t][i]);
-                        vph.push_back(std::move(tph[t][i]));
+                // Each window of counters yields ~CHUNK checksum-valid phrases.
+                uint64_t cs_denom = 1ull << cfg.cs_bits;
+                uint64_t window = CHUNK * cs_denom;
+                for (uint64_t base = 0; base < count && !found && !gpu_fail; base += window) {
+                    uint64_t wcount = std::min<uint64_t>(window, count - base);
+                    // 1. Parallel checksum filter: collect valid (ctr, phrase) in
+                    //    counter order (PBKDF2 deferred so GPU + CPU can share it).
+                    std::vector<std::vector<uint64_t>> tctr(hw);
+                    std::vector<std::vector<std::string>> tph(hw);
+                    std::vector<std::thread> gens;
+                    size_t per = (size_t)((wcount + hw - 1) / hw);
+                    for (unsigned t = 0; t < hw; ++t) {
+                        size_t a = (size_t)t * per, bnd = std::min<size_t>((size_t)wcount, a + per);
+                        if (a >= bnd) break;
+                        gens.emplace_back([&, t, a, bnd]() {
+                            int idx[24];
+                            for (size_t j = a; j < bnd; ++j) {
+                                uint64_t ctr = opt.start + base + j;
+                                fill_idx(ctr, cfg, idx);
+                                if (!checksum_valid_idx(idx, nwords)) continue;
+                                std::string ph; ph.reserve(200);
+                                for (int i = 0; i < nwords; ++i) { if (i) ph.push_back(' '); ph += g_words[idx[i]]; }
+                                tctr[t].push_back(ctr);
+                                tph[t].push_back(std::move(ph));
+                            }
+                        });
                     }
-                size_t cnt = ctrs.size();
-                cs_matches += cnt;
-                if (cnt) {
-                    // 2. Split PBKDF2: GPU derives [0,g) while CPU cores derive
-                    //    [g,cnt) in parallel; the two overlap.
-                    seeds.assign(cnt * 64, 0);
-                    size_t gshare = (size_t)(cnt * GPU_FRAC);
-                    pbk.begin(vph, 0, gshare);
-                    parallel_for(cnt - gshare, hw, [&](size_t a, size_t b) {
-                        unsigned char sd[64];
-                        for (size_t i = gshare + a; i < gshare + b; ++i)
-                            if (mnemonic_to_seed(vph[i], sd)) memcpy(&seeds[i * 64], sd, 64);
-                    });
-                    if (!pbk.wait_copy(seeds.data())) gpu_fail = true;
-                    // 3. GPU EC + parallel CKD/affine + compare.
-                    if (!gpu_fail) flush(); else { seeds.clear(); ctrs.clear(); }
+                    for (auto &g : gens) g.join();
+                    ctrs.clear();
+                    std::vector<std::string> vph;
+                    for (unsigned t = 0; t < hw; ++t)
+                        for (size_t i = 0; i < tctr[t].size(); ++i) {
+                            ctrs.push_back(tctr[t][i]);
+                            vph.push_back(std::move(tph[t][i]));
+                        }
+                    size_t cnt = ctrs.size();
+                    cs_matches += cnt;
+                    if (cnt) {
+                        // 2. Split PBKDF2: backend derives [0,gshare) while CPU
+                        //    cores derive [gshare,cnt) in parallel.
+                        seeds.assign(cnt * 64, 0);
+                        size_t gshare = pbkdf2_offload ? (size_t)(cnt * GPU_FRAC) : 0;
+                        bool gpu_pbk_ok = true;
+                        std::thread gpu_pbk_thread;
+                        if (gshare > 0) {
+                            gpu_pbk_thread = std::thread([&]() {
+                                if (!backend->pbkdf2_batch(vph, 0, gshare, seeds.data()))
+                                    gpu_pbk_ok = false;
+                            });
+                        }
+                        parallel_for(cnt - gshare, hw, [&](size_t a, size_t b) {
+                            unsigned char sd[64];
+                            for (size_t i = gshare + a; i < gshare + b; ++i)
+                                if (mnemonic_to_seed(vph[i], sd)) memcpy(&seeds[i * 64], sd, 64);
+                        });
+                        if (gpu_pbk_thread.joinable()) gpu_pbk_thread.join();
+                        if (!gpu_pbk_ok) {
+                            // Backend PBKDF2 failed; derive that share on the CPU.
+                            parallel_for(gshare, hw, [&](size_t a, size_t b) {
+                                unsigned char sd[64];
+                                for (size_t i = a; i < b; ++i)
+                                    if (mnemonic_to_seed(vph[i], sd)) memcpy(&seeds[i * 64], sd, 64);
+                            });
+                            pbkdf2_offload = false;
+                        }
+                        // 3. GPU EC + parallel CKD/affine + compare.
+                        flush();
+                    }
+                    if (opt.seconds > 0) {
+                        double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+                        if (el >= opt.seconds) break;
+                    }
                 }
-                if (opt.seconds > 0) {
-                    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
-                    if (el >= opt.seconds) break;
-                }
+                if (gpu_fail) { std::cerr << "GPU secp derivation failed\n"; return 1; }
+                if (found) { print_found(found_phrase, chain, addr_type, found_d.path, found_d); return 0; }
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+                std::cerr << "No match in scanned range. scanned=" << count
+                          << " checksum_matches=" << cs_matches << " elapsed=" << el << "s\n";
+                return 1;
             }
-            if (gpu_fail) { std::cerr << "GPU secp derivation failed\n"; return 1; }
-            if (found) { print_found(found_phrase, chain, addr_type, found_d.path, found_d); return 0; }
-            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
-            std::cerr << "No match in scanned range. scanned=" << count
-                      << " checksum_matches=" << cs_matches << " elapsed=" << el << "s\n";
-            return 1;
-#else
-            std::cerr << "This build was compiled without Metal; use --cpu-pbkdf2 or a Metal-enabled macOS build.\n";
-            return 2;
-#endif
         }
 
         // Defaults. Keep dispatches short enough for macOS GPU watchdog and

@@ -69,6 +69,7 @@ public:
                    uint64_t match_cap,
                    const std::vector<uint16_t>& cand_words) override {
         release_all();
+        exe_ = exe;
         if (!pick_opencl_device(device_, &dev_name_)) {
             std::cerr << "No OpenCL device available\n";
             return false;
@@ -238,12 +239,104 @@ public:
         return err == CL_SUCCESS;
     }
 
+    bool secp_scalarmult(const unsigned char* privs,
+                         size_t n,
+                         unsigned char* jac_out) override {
+        if (n == 0) return true;
+        if (!ctx_ || !queue_) return false;
+        if (!secp_kernel_ && !ensure_secp()) return false;
+        if (n > secp_cap_) {
+            if (secp_in_buf_) { clReleaseMemObject(secp_in_buf_); secp_in_buf_ = nullptr; }
+            if (secp_out_buf_) { clReleaseMemObject(secp_out_buf_); secp_out_buf_ = nullptr; }
+            cl_int err = CL_SUCCESS;
+            secp_cap_ = n;
+            secp_in_buf_ = clCreateBuffer(ctx_, CL_MEM_READ_ONLY, secp_cap_ * 32, nullptr, &err);
+            if (!secp_in_buf_ || err != CL_SUCCESS) return false;
+            secp_out_buf_ = clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, secp_cap_ * 96, nullptr, &err);
+            if (!secp_out_buf_ || err != CL_SUCCESS) return false;
+        }
+        cl_int err = clEnqueueWriteBuffer(queue_, secp_in_buf_, CL_FALSE, 0,
+                                          n * 32, privs, 0, nullptr, nullptr);
+        if (err != CL_SUCCESS) return false;
+        uint32_t cnt = (uint32_t)n;
+        err = CL_SUCCESS;
+        err |= clSetKernelArg(secp_kernel_, 0, sizeof(cl_mem), &secp_in_buf_);
+        err |= clSetKernelArg(secp_kernel_, 1, sizeof(cl_mem), &secp_out_buf_);
+        err |= clSetKernelArg(secp_kernel_, 2, sizeof(uint32_t), &cnt);
+        err |= clSetKernelArg(secp_kernel_, 3, sizeof(cl_mem), &secp_table_buf_);
+        if (err != CL_SUCCESS) return false;
+
+        size_t max_wg = 64;
+        clGetKernelWorkGroupInfo(secp_kernel_, device_, CL_KERNEL_WORK_GROUP_SIZE,
+                                 sizeof(max_wg), &max_wg, nullptr);
+        size_t lsize = std::min<size_t>(64, std::max<size_t>(1, max_wg));
+        size_t gsize = ((n + lsize - 1) / lsize) * lsize;
+        err = clEnqueueNDRangeKernel(queue_, secp_kernel_, 1, nullptr, &gsize, &lsize,
+                                     0, nullptr, nullptr);
+        if (err != CL_SUCCESS) return false;
+        err = clEnqueueReadBuffer(queue_, secp_out_buf_, CL_TRUE, 0,
+                                  n * 96, jac_out, 0, nullptr, nullptr);
+        return err == CL_SUCCESS;
+    }
+
     std::string device_name() const override {
         return dev_name_.empty() ? "OpenCL" : dev_name_;
     }
 
 private:
+    bool ensure_secp() {
+        if (secp_kernel_) return true;
+        if (!ctx_ || !queue_ || !device_) return false;
+        std::string path = find_asset_path(exe_.empty() ? "bloodhound" : exe_, "secp256k1.cl");
+        if (path.empty()) {
+            std::cerr << "Cannot open secp256k1.cl (looked next to executable and in src/)\n";
+            return false;
+        }
+        std::ifstream kf(path);
+        if (!kf) {
+            std::cerr << "Cannot read " << path << "\n";
+            return false;
+        }
+        std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+        const char* sp = src.c_str();
+        size_t slen = src.size();
+        cl_int err = CL_SUCCESS;
+        secp_program_ = clCreateProgramWithSource(ctx_, 1, &sp, &slen, &err);
+        if (!secp_program_ || err != CL_SUCCESS) {
+            std::cerr << "OpenCL clCreateProgramWithSource failed for secp256k1.cl (" << err << ")\n";
+            return false;
+        }
+        err = clBuildProgram(secp_program_, 1, &device_, "", nullptr, nullptr);
+        if (err != CL_SUCCESS) {
+            size_t log_sz = 0;
+            clGetProgramBuildInfo(secp_program_, device_, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_sz);
+            std::string log(log_sz, '\0');
+            if (log_sz > 0)
+                clGetProgramBuildInfo(secp_program_, device_, CL_PROGRAM_BUILD_LOG, log_sz, log.data(), nullptr);
+            std::cerr << "OpenCL kernel compile failed for " << path << ":\n" << log << "\n";
+            return false;
+        }
+        secp_kernel_ = clCreateKernel(secp_program_, "secp_pub_comb_kernel", &err);
+        if (!secp_kernel_ || err != CL_SUCCESS) {
+            std::cerr << "OpenCL secp_pub_comb_kernel not found (" << err << ")\n";
+            return false;
+        }
+        std::vector<unsigned char> tbl = build_comb_table();
+        secp_table_buf_ = clCreateBuffer(ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                         tbl.size(), tbl.data(), &err);
+        if (!secp_table_buf_ || err != CL_SUCCESS) {
+            std::cerr << "OpenCL comb table allocation failed (" << err << ")\n";
+            return false;
+        }
+        return true;
+    }
+
     void release_all() {
+        if (secp_out_buf_) { clReleaseMemObject(secp_out_buf_); secp_out_buf_ = nullptr; }
+        if (secp_in_buf_) { clReleaseMemObject(secp_in_buf_); secp_in_buf_ = nullptr; }
+        if (secp_table_buf_) { clReleaseMemObject(secp_table_buf_); secp_table_buf_ = nullptr; }
+        if (secp_kernel_) { clReleaseKernel(secp_kernel_); secp_kernel_ = nullptr; }
+        if (secp_program_) { clReleaseProgram(secp_program_); secp_program_ = nullptr; }
         if (sp_buf_) { clReleaseMemObject(sp_buf_); sp_buf_ = nullptr; }
         if (seed_buf_) { clReleaseMemObject(seed_buf_); seed_buf_ = nullptr; }
         if (pw_buf_) { clReleaseMemObject(pw_buf_); pw_buf_ = nullptr; }
@@ -257,6 +350,7 @@ private:
         if (queue_) { clReleaseCommandQueue(queue_); queue_ = nullptr; }
         if (ctx_) { clReleaseContext(ctx_); ctx_ = nullptr; }
         seed_cap_ = 0;
+        secp_cap_ = 0;
     }
 
     BackendCaps caps_;
@@ -266,6 +360,8 @@ private:
     cl_program program_ = nullptr;
     cl_kernel scan_kernel_ = nullptr;
     cl_kernel seed_kernel_ = nullptr;
+    cl_program secp_program_ = nullptr;
+    cl_kernel secp_kernel_ = nullptr;
     cl_mem params_buf_ = nullptr;
     cl_mem count_buf_ = nullptr;
     cl_mem match_buf_ = nullptr;
@@ -273,11 +369,16 @@ private:
     cl_mem pw_buf_ = nullptr;
     cl_mem seed_buf_ = nullptr;
     cl_mem sp_buf_ = nullptr;
+    cl_mem secp_table_buf_ = nullptr;
+    cl_mem secp_in_buf_ = nullptr;
+    cl_mem secp_out_buf_ = nullptr;
     uint64_t cap_ = 0;
     size_t grid_ = 0;
     size_t tg_ = 256;
     size_t seed_cap_ = 0;
+    size_t secp_cap_ = 0;
     std::string dev_name_;
+    std::string exe_;
 };
 
 } // namespace
@@ -296,7 +397,7 @@ BackendCaps opencl_caps() {
     BackendCaps c;
     c.checksum_scan = opencl_available();
     c.pbkdf2 = opencl_available();
-    c.secp256k1 = false; // CPU derivation for now
+    c.secp256k1 = opencl_available();
     c.name = "opencl";
     return c;
 }

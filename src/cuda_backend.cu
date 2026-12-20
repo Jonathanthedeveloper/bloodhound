@@ -1,4 +1,5 @@
 #include "cuda_backend.h"
+#include "util.h"
 
 #ifndef BLOODHOUND_USE_CUDA
   #define BLOODHOUND_USE_CUDA 0
@@ -256,6 +257,217 @@ __global__ void bip39_seed_kernel(const uint8_t* pwbuf, SeedParams sp, uint8_t* 
     }
 }
 
+// ============================================================================
+// secp256k1 field + EC arithmetic (software, 8x32-bit limbs), port of
+// secp256k1.metal. Used for batched k*G public-key derivation on CUDA.
+// ============================================================================
+__constant__ uint32_t SECP_P[8] = {
+    0xFFFFFC2Fu, 0xFFFFFFFEu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu
+};
+
+__device__ __forceinline__ void fe_copy(uint32_t r[8], const uint32_t a[8]) {
+    for (uint32_t i = 0; i < 8; ++i) r[i] = a[i];
+}
+__device__ __forceinline__ void fe_zero(uint32_t r[8]) {
+    for (uint32_t i = 0; i < 8; ++i) r[i] = 0;
+}
+__device__ __forceinline__ void fe_one(uint32_t r[8]) {
+    r[0] = 1; for (uint32_t i = 1; i < 8; ++i) r[i] = 0;
+}
+__device__ __forceinline__ bool fe_is_zero(const uint32_t a[8]) {
+    uint32_t x = 0; for (uint32_t i = 0; i < 8; ++i) x |= a[i]; return x == 0;
+}
+__device__ __forceinline__ bool fe_eq(const uint32_t a[8], const uint32_t b[8]) {
+    uint32_t x = 0; for (uint32_t i = 0; i < 8; ++i) x |= (a[i] ^ b[i]); return x == 0;
+}
+__device__ __forceinline__ bool fe_ge_p(const uint32_t a[8]) {
+    for (int i = 7; i >= 0; --i) {
+        if (a[i] > SECP_P[i]) return true;
+        if (a[i] < SECP_P[i]) return false;
+    }
+    return true;
+}
+__device__ __forceinline__ void fe_sub_p(uint32_t a[8]) {
+    uint64_t borrow = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        uint64_t t = (uint64_t)a[i] - (uint64_t)SECP_P[i] - borrow;
+        a[i] = (uint32_t)t;
+        borrow = (t >> 63) & 1u;
+    }
+}
+__device__ __forceinline__ void fe_add(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint64_t carry = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        uint64_t t = (uint64_t)a[i] + (uint64_t)b[i] + carry;
+        r[i] = (uint32_t)t; carry = t >> 32;
+    }
+    if (carry || fe_ge_p(r)) fe_sub_p(r);
+}
+__device__ __forceinline__ void fe_sub(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint64_t borrow = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        uint64_t t = (uint64_t)a[i] - (uint64_t)b[i] - borrow;
+        r[i] = (uint32_t)t; borrow = (t >> 63) & 1u;
+    }
+    if (borrow) {
+        uint64_t carry = 0;
+        for (uint32_t i = 0; i < 8; ++i) {
+            uint64_t t = (uint64_t)r[i] + (uint64_t)SECP_P[i] + carry;
+            r[i] = (uint32_t)t; carry = t >> 32;
+        }
+    }
+}
+__device__ __forceinline__ void fe_reduce(uint32_t prod[16], uint32_t r[8]) {
+    uint32_t acc[10];
+    for (uint32_t i = 0; i < 8; ++i) acc[i] = prod[i];
+    acc[8] = 0; acc[9] = 0;
+
+    uint64_t carry = 0;
+    for (uint32_t k = 0; k < 8; ++k) {
+        uint64_t t = (uint64_t)acc[k] + (uint64_t)prod[8 + k] * 977u + carry;
+        acc[k] = (uint32_t)t; carry = t >> 32;
+    }
+    acc[8] = (uint32_t)carry;
+
+    carry = 0;
+    for (uint32_t k = 0; k < 8; ++k) {
+        uint64_t t = (uint64_t)acc[k + 1] + (uint64_t)prod[8 + k] + carry;
+        acc[k + 1] = (uint32_t)t; carry = t >> 32;
+    }
+    acc[9] = (uint32_t)carry;
+
+    uint64_t hi = (uint64_t)acc[8] | ((uint64_t)acc[9] << 32);
+    acc[8] = 0; acc[9] = 0;
+    uint64_t p0 = 977ull * hi;
+    uint64_t t = (uint64_t)acc[0] + (p0 & 0xffffffffull);
+    acc[0] = (uint32_t)t; carry = (t >> 32) + (p0 >> 32);
+    for (uint32_t k = 1; k < 10; ++k) { t = (uint64_t)acc[k] + carry; acc[k] = (uint32_t)t; carry = t >> 32; }
+    t = (uint64_t)acc[1] + (hi & 0xffffffffull);
+    acc[1] = (uint32_t)t; carry = (t >> 32) + (hi >> 32);
+    for (uint32_t k = 2; k < 10; ++k) { t = (uint64_t)acc[k] + carry; acc[k] = (uint32_t)t; carry = t >> 32; }
+
+    if (acc[8]) {
+        uint32_t h = acc[8]; acc[8] = 0;
+        t = (uint64_t)acc[0] + (uint64_t)h * 0x3D1u; acc[0] = (uint32_t)t; carry = t >> 32;
+        t = (uint64_t)acc[1] + (uint64_t)h + carry;  acc[1] = (uint32_t)t; carry = t >> 32;
+        for (uint32_t k = 2; k < 8; ++k) { t = (uint64_t)acc[k] + carry; acc[k] = (uint32_t)t; carry = t >> 32; }
+    }
+
+    for (uint32_t i = 0; i < 8; ++i) r[i] = acc[i];
+    if (fe_ge_p(r)) fe_sub_p(r);
+}
+__device__ __forceinline__ void fe_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint32_t prod[16];
+    uint64_t lo = 0, hi = 0;
+    for (uint32_t col = 0; col < 15; ++col) {
+        uint32_t i0 = (col <= 7) ? 0u : (col - 7u);
+        uint32_t i1 = (col <= 7) ? col : 7u;
+        for (uint32_t i = i0; i <= i1; ++i) {
+            uint64_t m = (uint64_t)a[i] * (uint64_t)b[col - i];
+            uint64_t t = lo + m; hi += (t < lo) ? 1u : 0u; lo = t;
+        }
+        prod[col] = (uint32_t)lo;
+        lo = (lo >> 32) | (hi << 32); hi >>= 32;
+    }
+    prod[15] = (uint32_t)lo;
+    fe_reduce(prod, r);
+}
+__device__ __forceinline__ void fe_sqr(uint32_t r[8], const uint32_t a[8]) { fe_mul(r, a, a); }
+
+struct JPoint { uint32_t X[8]; uint32_t Y[8]; uint32_t Z[8]; };
+
+__device__ __forceinline__ bool j_is_inf(const JPoint &P) { return fe_is_zero(P.Z); }
+
+__device__ __forceinline__ void j_double(JPoint &R, const JPoint &P) {
+    if (fe_is_zero(P.Y) || fe_is_zero(P.Z)) {
+        fe_zero(R.X); fe_zero(R.Y); fe_zero(R.Z); return;
+    }
+    uint32_t A[8], B[8], C[8], D[8], E[8], F[8], t1[8], t2[8];
+    fe_sqr(A, P.X);
+    fe_sqr(B, P.Y);
+    fe_sqr(C, B);
+    fe_add(t1, P.X, B); fe_sqr(t1, t1); fe_sub(t1, t1, A); fe_sub(t1, t1, C);
+    fe_add(D, t1, t1);
+    fe_add(E, A, A); fe_add(E, E, A);
+    fe_sqr(F, E);
+    fe_add(t1, D, D); fe_sub(R.X, F, t1);
+    fe_sub(t2, D, R.X); fe_mul(t2, E, t2);
+    fe_add(t1, C, C); fe_add(t1, t1, t1); fe_add(t1, t1, t1);
+    fe_sub(R.Y, t2, t1);
+    fe_mul(t1, P.Y, P.Z); fe_add(R.Z, t1, t1);
+}
+
+__device__ __forceinline__ void j_add_affine(JPoint &R, const JPoint &P,
+                                             const uint32_t qx[8], const uint32_t qy[8]) {
+    if (j_is_inf(P)) { fe_copy(R.X, qx); fe_copy(R.Y, qy); fe_one(R.Z); return; }
+    uint32_t Z1Z1[8], U2[8], S2[8], H[8], r_[8], HH[8], HHH[8], t1[8], t2[8];
+    fe_sqr(Z1Z1, P.Z);
+    fe_mul(U2, qx, Z1Z1);
+    fe_mul(S2, qy, P.Z); fe_mul(S2, S2, Z1Z1);
+    if (fe_eq(U2, P.X)) {
+        if (fe_eq(S2, P.Y)) { j_double(R, P); return; }
+        fe_zero(R.X); fe_zero(R.Y); fe_zero(R.Z); return;
+    }
+    fe_sub(H, U2, P.X);
+    fe_sub(r_, S2, P.Y);
+    fe_sqr(HH, H);
+    fe_mul(HHH, H, HH);
+    fe_mul(t1, P.X, HH);
+    fe_sqr(R.X, r_); fe_sub(R.X, R.X, HHH);
+    fe_add(t2, t1, t1); fe_sub(R.X, R.X, t2);
+    fe_sub(t2, t1, R.X); fe_mul(t2, r_, t2);
+    fe_mul(t1, P.Y, HHH);
+    fe_sub(R.Y, t2, t1);
+    fe_mul(R.Z, P.Z, H);
+}
+
+__device__ __forceinline__ void secp_load_be32(const uint8_t *p, uint32_t out[8]) {
+    for (uint32_t i = 0; i < 8; ++i) {
+        uint32_t off = (7 - i) * 4;
+        out[i] = ((uint32_t)p[off] << 24) | ((uint32_t)p[off + 1] << 16) |
+                 ((uint32_t)p[off + 2] << 8) | (uint32_t)p[off + 3];
+    }
+}
+__device__ __forceinline__ void secp_store_be32(uint8_t *p, const uint32_t v[8]) {
+    for (uint32_t i = 0; i < 8; ++i) {
+        uint32_t off = (7 - i) * 4;
+        p[off]     = (uint8_t)(v[i] >> 24);
+        p[off + 1] = (uint8_t)(v[i] >> 16);
+        p[off + 2] = (uint8_t)(v[i] >> 8);
+        p[off + 3] = (uint8_t)(v[i]);
+    }
+}
+
+__device__ __forceinline__ void secp_scalar_mult_G_comb(const uint32_t k[8],
+                                                        const uint8_t *table,
+                                                        JPoint &R) {
+    fe_zero(R.X); fe_zero(R.Y); fe_zero(R.Z);
+    for (uint32_t i = 0; i < 64; ++i) {
+        uint32_t d = (k[i >> 3] >> ((i & 7u) * 4u)) & 0xfu;
+        if (d == 0) continue;
+        const uint8_t *e = table + (uint32_t)((i * 16u + d) * 64u);
+        uint32_t tx[8], ty[8];
+        secp_load_be32(e, tx);
+        secp_load_be32(e + 32, ty);
+        JPoint T; j_add_affine(T, R, tx, ty); R = T;
+    }
+}
+
+__global__ void secp_pub_comb_kernel(const uint8_t *scalars, uint8_t *out,
+                                     uint32_t count, const uint8_t *table) {
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= count) return;
+    uint32_t k[8];
+    secp_load_be32(scalars + (uint64_t)gid * 32ull, k);
+    JPoint R;
+    secp_scalar_mult_G_comb(k, table, R);
+    uint8_t *dst = out + (uint64_t)gid * 96ull;
+    secp_store_be32(dst, R.X);
+    secp_store_be32(dst + 32, R.Y);
+    secp_store_be32(dst + 64, R.Z);
+}
+
 class CudaComputeBackend : public ComputeBackend {
 public:
     CudaComputeBackend() : caps_(cuda_caps()) {}
@@ -317,6 +529,7 @@ public:
                       size_t off, size_t n,
                       unsigned char* out_seeds) override {
         if (n == 0) return true;
+        cudaSetDevice(0);
         if (n > seed_cap_) {
             if (d_pw_) cudaFree(d_pw_);
             if (d_seed_) cudaFree(d_seed_);
@@ -342,16 +555,47 @@ public:
         return cudaMemcpy(out_seeds, d_seed_, n * 64, cudaMemcpyDeviceToHost) == cudaSuccess;
     }
 
+    bool secp_scalarmult(const unsigned char* privs,
+                         size_t n,
+                         unsigned char* jac_out) override {
+        if (n == 0) return true;
+        cudaSetDevice(0);
+        if (!d_secp_table_) {
+            std::vector<unsigned char> tbl = build_comb_table();
+            if (cudaMalloc(&d_secp_table_, tbl.size()) != cudaSuccess) return false;
+            if (cudaMemcpy(d_secp_table_, tbl.data(), tbl.size(),
+                           cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        }
+        if (n > secp_cap_) {
+            if (d_secp_in_) { cudaFree(d_secp_in_); d_secp_in_ = nullptr; }
+            if (d_secp_out_) { cudaFree(d_secp_out_); d_secp_out_ = nullptr; }
+            secp_cap_ = n;
+            if (cudaMalloc(&d_secp_in_, secp_cap_ * 32) != cudaSuccess) return false;
+            if (cudaMalloc(&d_secp_out_, secp_cap_ * 96) != cudaSuccess) return false;
+        }
+        if (cudaMemcpy(d_secp_in_, privs, n * 32, cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
+        uint32_t thr = 256u;
+        uint32_t blk = ((uint32_t)n + thr - 1u) / thr;
+        secp_pub_comb_kernel<<<blk, thr>>>(d_secp_in_, d_secp_out_, (uint32_t)n, d_secp_table_);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+        return cudaMemcpy(jac_out, d_secp_out_, n * 96, cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+
     std::string device_name() const override { return dev_name_.empty() ? "CUDA" : dev_name_; }
 
 private:
     void release_all() {
+        if (d_secp_out_) { cudaFree(d_secp_out_); d_secp_out_ = nullptr; }
+        if (d_secp_in_) { cudaFree(d_secp_in_); d_secp_in_ = nullptr; }
+        if (d_secp_table_) { cudaFree(d_secp_table_); d_secp_table_ = nullptr; }
         if (d_seed_) { cudaFree(d_seed_); d_seed_ = nullptr; }
         if (d_pw_) { cudaFree(d_pw_); d_pw_ = nullptr; }
         if (d_cand_) { cudaFree(d_cand_); d_cand_ = nullptr; }
         if (d_matches_) { cudaFree(d_matches_); d_matches_ = nullptr; }
         if (d_count_) { cudaFree(d_count_); d_count_ = nullptr; }
         seed_cap_ = 0;
+        secp_cap_ = 0;
     }
 
     BackendCaps caps_;
@@ -360,9 +604,13 @@ private:
     uint16_t* d_cand_ = nullptr;
     uint8_t* d_pw_ = nullptr;
     uint8_t* d_seed_ = nullptr;
+    uint8_t* d_secp_table_ = nullptr;
+    uint8_t* d_secp_in_ = nullptr;
+    uint8_t* d_secp_out_ = nullptr;
     uint64_t cap_ = 0;
     uint32_t grid_ = 0, tg_ = 256, blocks_ = 1;
     size_t seed_cap_ = 0;
+    size_t secp_cap_ = 0;
     std::string dev_name_;
 };
 
@@ -377,7 +625,7 @@ BackendCaps cuda_caps() {
     BackendCaps c;
     c.checksum_scan = cuda_available();
     c.pbkdf2 = cuda_available();
-    c.secp256k1 = false;
+    c.secp256k1 = cuda_available();
     c.name = "cuda";
     return c;
 }

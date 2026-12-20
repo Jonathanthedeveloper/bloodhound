@@ -48,10 +48,12 @@ cmake --build build -j
 |---|:---:|:---:|:---:|---|
 | `auto` | yes | yes | yes | Picks Metal → CUDA → Vulkan → OpenCL → CPU |
 | `metal` | GPU | GPU+CPU | GPU | macOS Apple Silicon / AMD |
-| `cuda` | GPU | GPU | CPU | NVIDIA GPUs (`nvcc` auto-detected by CMake) |
-| `vulkan` | GPU | CPU | CPU | Cross-vendor GPUs (Vulkan SDK + `glslc`/`glslangValidator`) |
-| `opencl` | GPU | GPU | CPU | Cross-vendor GPUs (NVIDIA/AMD/Intel/Apple/ARM/PoCL) |
+| `cuda` | GPU | GPU | GPU | NVIDIA GPUs (`nvcc` auto-detected by CMake) |
+| `vulkan` | GPU | CPU | GPU | Cross-vendor GPUs (Vulkan SDK + `glslc`/`glslangValidator`) |
+| `opencl` | GPU | GPU | GPU | Cross-vendor GPUs (NVIDIA/AMD/Intel/Apple/ARM/PoCL) |
 | `cpu` | CPU | CPU | CPU | Always available everywhere |
+
+GPU backends accelerate secp256k1 public-key derivation with a batched comb kernel; PBKDF2 runs on the GPU when supported (Metal, CUDA, OpenCL) and falls back to the CPU otherwise. Run `./bloodhound secp-selftest --backend <name>` to validate a backend's k*G output against OpenSSL on your hardware.
 
 ## Usage
 
@@ -115,7 +117,7 @@ Bundled official BIP-39 lists live in `wordlists/` (English default): `english`,
 
 - `--xpub KEY` — match an account xpub instead of an address (secp256k1 chains).
 - `--gap N` — also try address indices `0..N`.
-- `--cpu-pbkdf2` — force CPU-only seed derivation.
+- `--cpu-pbkdf2` — force the CPU-only derivation path (CPU PBKDF2 + secp256k1).
 - `--seconds S` — time limit; `--forever` keeps `generate` running.
 - `--info` — print the template's total candidate count.
 
@@ -150,17 +152,18 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-After building the Metal binary with `./build.sh`, you can also run the CLI suite and GPU selftests directly:
+After building the binary, you can also run the CLI suite and GPU selftests directly:
 
 ```sh
 bash tests/cli_test.sh ./bloodhound
 ./bloodhound fe-selftest --count 1024
-./bloodhound secp-selftest --count 200000
+./bloodhound secp-selftest --count 200000                 # auto-selected backend
+./bloodhound secp-selftest --backend opencl --count 4096  # specific backend
 ```
 
 ## Contributing
 
-Small, focused fixes are welcome. Run the test suite above (and `./bloodhound secp-selftest --count 200000` after Metal changes) before opening a pull request.
+Small, focused fixes are welcome. Run the test suite above (and the relevant `fe-selftest` / `secp-selftest --backend <name>` after GPU math or backend changes) before opening a pull request.
 
 ## License
 

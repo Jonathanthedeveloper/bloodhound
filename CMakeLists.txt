@@ -23,6 +23,7 @@ set(BLOODHOUND_SRC
   src/opencl_backend.cpp
   src/vulkan_backend.cpp
   src/backend.cpp
+  src/secp_gpu.cpp
 )
 if(APPLE AND BLOODHOUND_METAL)
   list(APPEND BLOODHOUND_SRC src/metal_backend.mm)
@@ -106,18 +107,27 @@ if(BLOODHOUND_VULKAN)
     find_program(GLSLC_EXECUTABLE NAMES glslc glslangValidator)
     if(GLSLC_EXECUTABLE)
       set(SPV_OUT ${CMAKE_CURRENT_BINARY_DIR}/sha256_scan.spv)
+      set(SECP_SPV_OUT ${CMAKE_CURRENT_BINARY_DIR}/secp256k1.spv)
       if(GLSLC_EXECUTABLE MATCHES "glslangValidator")
         add_custom_command(OUTPUT ${SPV_OUT}
           COMMAND ${GLSLC_EXECUTABLE} -V ${CMAKE_CURRENT_SOURCE_DIR}/src/sha256_scan.comp -o ${SPV_OUT}
           DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/sha256_scan.comp
           COMMENT "Compiling Vulkan compute shader sha256_scan.comp -> sha256_scan.spv")
+        add_custom_command(OUTPUT ${SECP_SPV_OUT}
+          COMMAND ${GLSLC_EXECUTABLE} -V ${CMAKE_CURRENT_SOURCE_DIR}/src/secp256k1.comp -o ${SECP_SPV_OUT}
+          DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/secp256k1.comp
+          COMMENT "Compiling Vulkan compute shader secp256k1.comp -> secp256k1.spv")
       else()
         add_custom_command(OUTPUT ${SPV_OUT}
           COMMAND ${GLSLC_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/sha256_scan.comp -o ${SPV_OUT}
           DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/sha256_scan.comp
           COMMENT "Compiling Vulkan compute shader sha256_scan.comp -> sha256_scan.spv")
+        add_custom_command(OUTPUT ${SECP_SPV_OUT}
+          COMMAND ${GLSLC_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/src/secp256k1.comp -o ${SECP_SPV_OUT}
+          DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/secp256k1.comp
+          COMMENT "Compiling Vulkan compute shader secp256k1.comp -> secp256k1.spv")
       endif()
-      add_custom_target(vulkan_shaders ALL DEPENDS ${SPV_OUT})
+      add_custom_target(vulkan_shaders ALL DEPENDS ${SPV_OUT} ${SECP_SPV_OUT})
       add_dependencies(bloodhound vulkan_shaders)
     endif()
   else()
