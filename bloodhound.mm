@@ -56,6 +56,7 @@
 #include <unordered_map>
 #include <vector>
 #include "util.h"
+#include "metal_backend.h"
 
 struct FieldMap {
     uint32_t w0, shr0, mask0, shl0;
@@ -2301,7 +2302,7 @@ static bool derived_matches(const DerivedResult &d, const TargetInfo &t) {
 #if BLOODHOUND_HAS_METAL
 // Compile the secp256k1 Metal module (shared library used by the self-test and
 // the GPU-secp derivation path). Returns nil and prints on failure.
-static id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe) {
+id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe) {
     size_t slash = exe.find_last_of('/');
     std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
     std::string path = dir + "/secp256k1.metal";
@@ -2317,75 +2318,6 @@ static id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string 
                   << (err ? [[err localizedDescription] UTF8String] : "unknown") << "\n";
     }
     return lib;
-}
-
-// Validate GPU field arithmetic (a^2 mod p, 3a mod p) against OpenSSL BN.
-static bool run_fe_selftest(const std::string &exe, int n) {
-    @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) { std::cerr << "No Metal device\n"; return false; }
-        id<MTLLibrary> lib = load_secp_library(device, exe);
-        if (!lib) return false;
-        id<MTLFunction> fn = [lib newFunctionWithName:@"fe_test_kernel"];
-        if (!fn) { std::cerr << "fe_test_kernel not found\n"; return false; }
-        NSError *err = nil;
-        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) { std::cerr << "pipeline error\n"; return false; }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        if (n < 1) n = 1;
-        std::vector<unsigned char> in((size_t)n * 32);
-        std::mt19937_64 rng(0xFEE1DEADULL);
-        for (auto &b : in) b = (unsigned char)(rng() & 0xff);
-        id<MTLBuffer> ibuf = [device newBufferWithLength:in.size() options:MTLResourceStorageModeShared];
-        memcpy([ibuf contents], in.data(), in.size());
-        id<MTLBuffer> obuf = [device newBufferWithLength:(size_t)n * 64 options:MTLResourceStorageModeShared];
-        uint32_t cnt = (uint32_t)n;
-        id<MTLBuffer> cbuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        memcpy([cbuf contents], &cnt, sizeof(cnt));
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:ibuf offset:0 atIndex:0];
-        [enc setBuffer:obuf offset:0 atIndex:1];
-        [enc setBuffer:cbuf offset:0 atIndex:2];
-        NSUInteger tg = std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup);
-        [enc dispatchThreadgroups:MTLSizeMake((n + tg - 1) / tg, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-
-        // secp256k1 p
-        BIGNUM *p = nullptr;
-        BN_hex2bn(&p, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F");
-        BN_CTX *ctx = BN_CTX_new();
-        const unsigned char *gpu = (const unsigned char *)[obuf contents];
-        int bad = 0;
-        for (int i = 0; i < n; ++i) {
-            BIGNUM *a = BN_bin2bn(in.data() + (size_t)i * 32, 32, nullptr);
-            BN_mod(a, a, p, ctx);
-            BIGNUM *sq = BN_new(); BN_mod_sqr(sq, a, p, ctx);
-            BIGNUM *t3 = BN_new(); BIGNUM *gx = nullptr;
-            BN_hex2bn(&gx, "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798");
-            BN_mod_mul(t3, a, gx, p, ctx);
-            unsigned char esq[32], et3[32];
-            BN_bn2binpad(sq, esq, 32); BN_bn2binpad(t3, et3, 32);
-            if (memcmp(esq, gpu + (size_t)i * 64, 32) != 0 ||
-                memcmp(et3, gpu + (size_t)i * 64 + 32, 32) != 0) {
-                if (bad < 3) {
-                    std::cerr << "FE MISMATCH at " << i
-                              << "\n  cpu sqr=" << hex32(esq, 32)
-                              << "\n  gpu sqr=" << hex32(gpu + (size_t)i * 64, 32)
-                              << "\n  cpu 3a =" << hex32(et3, 32)
-                              << "\n  gpu 3a =" << hex32(gpu + (size_t)i * 64 + 32, 32) << "\n";
-                }
-                ++bad;
-            }
-            BN_free(a); BN_free(sq); BN_free(t3); BN_free(gx);
-        }
-        BN_free(p); BN_CTX_free(ctx);
-        if (bad == 0) { std::cout << "fe-selftest: PASS (" << n << " field ops match OpenSSL)\n"; return true; }
-        std::cerr << "fe-selftest: FAIL (" << bad << "/" << n << ")\n";
-        return false;
-    }
 }
 
 // Validate the GPU secp256k1 k*G implementation against OpenSSL over n random
@@ -2416,7 +2348,7 @@ std::vector<unsigned char> build_comb_table() {
 }
 
 #else
-static bool run_fe_selftest(const std::string &exe, int n) {
+bool run_fe_selftest(const std::string &exe, int n) {
     (void)exe; (void)n;
     std::cerr << "fe-selftest requires a Metal build (macOS).\n";
     return false;
@@ -2424,108 +2356,6 @@ static bool run_fe_selftest(const std::string &exe, int n) {
 #endif
 
 #if BLOODHOUND_HAS_METAL
-static bool run_secp_selftest(const std::string &exe, int n) {
-    @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) { std::cerr << "No Metal device\n"; return false; }
-        id<MTLLibrary> lib = load_secp_library(device, exe);
-        if (!lib) return false;
-        id<MTLFunction> fn = [lib newFunctionWithName:@"secp_pub_comb_kernel"];
-        if (!fn) { std::cerr << "secp_pub_comb_kernel not found\n"; return false; }
-        NSError *err = nil;
-        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) { std::cerr << "pipeline error\n"; return false; }
-        id<MTLCommandQueue> queue = [device newCommandQueue];
-        std::vector<unsigned char> tbl = build_comb_table();
-        id<MTLBuffer> tbuf = [device newBufferWithLength:tbl.size() options:MTLResourceStorageModeShared];
-        memcpy([tbuf contents], tbl.data(), tbl.size());
-
-        if (n < 2) n = 2;
-        std::vector<unsigned char> scalars((size_t)n * 32, 0);
-        std::mt19937_64 rng(0xB100D5EEDULL);
-        // k = 1 and k = 2 as known vectors.
-        scalars[31] = 1;
-        scalars[63] = 2;
-        for (int i = 2; i < n; ++i) {
-            unsigned char *s = scalars.data() + (size_t)i * 32;
-            for (int b = 1; b < 32; ++b) s[b] = (unsigned char)(rng() & 0xff); // s[0]=0 -> < n, nonzero
-            if (s[31] == 0 && i % 3 == 0) s[31] = 1;
-        }
-        id<MTLBuffer> sbuf = [device newBufferWithLength:scalars.size() options:MTLResourceStorageModeShared];
-        memcpy([sbuf contents], scalars.data(), scalars.size());
-        id<MTLBuffer> obuf = [device newBufferWithLength:(size_t)n * 96 options:MTLResourceStorageModeShared];
-        uint32_t cnt = (uint32_t)n;
-        id<MTLBuffer> cbuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        memcpy([cbuf contents], &cnt, sizeof(cnt));
-
-        auto gpu_t0 = std::chrono::steady_clock::now();
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:sbuf offset:0 atIndex:0];
-        [enc setBuffer:obuf offset:0 atIndex:1];
-        [enc setBuffer:cbuf offset:0 atIndex:2];
-        [enc setBuffer:tbuf offset:0 atIndex:3];
-        NSUInteger tg = std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup);
-        NSUInteger ng = (n + tg - 1) / tg;
-        [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] == MTLCommandBufferStatusError) { std::cerr << "GPU error\n"; return false; }
-        double gpu_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - gpu_t0).count();
-        std::cerr << "  GPU k*G: " << n << " in " << gpu_s << "s = "
-                  << (n / gpu_s / 1000.0) << " k/s\n";
-        {
-            auto c0 = std::chrono::steady_clock::now();
-            unsigned char tmp[65]; size_t tl = 0;
-            for (int i = 0; i < n; ++i) secp_pubkey(scalars.data() + (size_t)i * 32, tmp, sizeof(tmp), tl, false);
-            double cs = std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
-            std::cerr << "  CPU k*G (1 core, OpenSSL): " << n << " in " << cs << "s = "
-                      << (n / cs / 1000.0) << " k/s\n";
-        }
-
-        BIGNUM *p = nullptr;
-        BN_hex2bn(&p, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F");
-        BN_CTX *bctx = BN_CTX_new();
-        const unsigned char *gpu = (const unsigned char *)[obuf contents];
-        int mismatches = 0;
-        for (int i = 0; i < n; ++i) {
-            unsigned char expect[65]; size_t elen = 0;
-            if (!secp_pubkey(scalars.data() + (size_t)i * 32, expect, sizeof(expect), elen, false) || elen != 65) {
-                std::cerr << "CPU pubkey failed at " << i << "\n"; return false;
-            }
-            // Convert GPU Jacobian (X,Y,Z) to affine on the CPU.
-            const unsigned char *g = gpu + (size_t)i * 96;
-            unsigned char gx[32] = {0}, gy[32] = {0};
-            BIGNUM *X = BN_bin2bn(g, 32, nullptr), *Y = BN_bin2bn(g + 32, 32, nullptr), *Z = BN_bin2bn(g + 64, 32, nullptr);
-            if (!BN_is_zero(Z)) {
-                BIGNUM *zi = BN_new(), *zi2 = BN_new(), *zi3 = BN_new(), *ax = BN_new(), *ay = BN_new();
-                BN_mod_inverse(zi, Z, p, bctx); BN_mod_sqr(zi2, zi, p, bctx); BN_mod_mul(zi3, zi2, zi, p, bctx);
-                BN_mod_mul(ax, X, zi2, p, bctx); BN_mod_mul(ay, Y, zi3, p, bctx);
-                BN_bn2binpad(ax, gx, 32); BN_bn2binpad(ay, gy, 32);
-                BN_free(zi); BN_free(zi2); BN_free(zi3); BN_free(ax); BN_free(ay);
-            }
-            BN_free(X); BN_free(Y); BN_free(Z);
-            if (memcmp(expect + 1, gx, 32) != 0 || memcmp(expect + 33, gy, 32) != 0) {
-                if (mismatches < 3) {
-                    std::cerr << "MISMATCH at scalar " << i
-                              << "\n  cpu X=" << hex32(expect + 1, 32) << "  Y=" << hex32(expect + 33, 32)
-                              << "\n  gpu X=" << hex32(gx, 32) << "  Y=" << hex32(gy, 32) << "\n";
-                }
-                ++mismatches;
-            }
-        }
-        BN_free(p); BN_CTX_free(bctx);
-        if (mismatches == 0) {
-            std::cout << "secp-selftest: PASS (" << n << " scalars match OpenSSL)\n";
-            return true;
-        }
-        std::cerr << "secp-selftest: FAIL (" << mismatches << "/" << n << " mismatched)\n";
-        return false;
-    }
-}
-
 // Split [0,n) across `nthreads` and run body(begin,end) on each range.
 static void parallel_for(size_t n, unsigned nthreads,
                          const std::function<void(size_t, size_t)> &body) {
