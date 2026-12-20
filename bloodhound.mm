@@ -6,7 +6,15 @@
 // Scan:  ./bloodhound scan --template "<12 or 24 words, ? for blanks>" --limit 10
 // Match: ./bloodhound target --target <ADDRESS> --template "<12 or 24 words, ? for blanks>"
 
-#if defined(__APPLE__) && defined(BLOODHOUND_USE_METAL)
+#ifndef BLOODHOUND_USE_METAL
+  #if defined(__APPLE__)
+    #define BLOODHOUND_USE_METAL 1
+  #else
+    #define BLOODHOUND_USE_METAL 0
+  #endif
+#endif
+
+#if BLOODHOUND_USE_METAL
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #define BLOODHOUND_HAS_METAL 1
@@ -82,6 +90,7 @@ static const size_t SEED_STRIDE = 256;  // bytes per password record (len + phra
 static const uint32_t SEED_TG = 128;    // threads per threadgroup for PBKDF2 kernel
 static const size_t SEED_CHUNK = 32768; // seeds per GPU PBKDF2 dispatch (~2 s on M5)
 
+#if BLOODHOUND_HAS_METAL
 struct SeedSlot {
     id<MTLBuffer> pwbuf;
     id<MTLBuffer> seedbuf;
@@ -90,6 +99,7 @@ struct SeedSlot {
     std::vector<uint64_t> ctrs;
     bool busy = false;
 };
+#endif
 
 static std::vector<std::string> g_words;
 static std::unordered_map<std::string, int> g_index;
@@ -1486,6 +1496,12 @@ static void fill_idx(uint64_t ctr, const SolverConfig &cfg, int idx[24]) {
     }
 }
 
+static bool checksum_valid_ctr(uint64_t ctr, const SolverConfig &cfg) {
+    int idx[24];
+    fill_idx(ctr, cfg, idx);
+    return checksum_valid_idx(idx, cfg.nwords);
+}
+
 // Reconstruct phrase without allocation-heavy parsing.
 static void phrase_into(uint64_t ctr, const SolverConfig &cfg, std::string &out) {
     int idx[24];
@@ -2289,6 +2305,7 @@ static bool derived_matches(const DerivedResult &d, const TargetInfo &t) {
     return d.address == t.canonical;
 }
 
+#if BLOODHOUND_HAS_METAL
 // Compile the secp256k1 Metal module (shared library used by the self-test and
 // the GPU-secp derivation path). Returns nil and prints on failure.
 static id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe) {
@@ -2405,6 +2422,15 @@ static std::vector<unsigned char> build_comb_table() {
     return tbl;
 }
 
+#else
+static bool run_fe_selftest(const std::string &exe, int n) {
+    (void)exe; (void)n;
+    std::cerr << "fe-selftest requires a Metal build (macOS).\n";
+    return false;
+}
+#endif
+
+#if BLOODHOUND_HAS_METAL
 static bool run_secp_selftest(const std::string &exe, int n) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -2711,9 +2737,20 @@ static bool gpu_secp_addresses(GpuSecp &gpu, const unsigned char *seeds, size_t 
     });
     return true;
 }
+#else
+static bool run_secp_selftest(const std::string &exe, int n) {
+    (void)exe; (void)n;
+    std::cerr << "secp-selftest requires a Metal build (macOS).\n";
+    return false;
+}
+#endif
 
 int main(int argc, char **argv) {
+#if BLOODHOUND_HAS_METAL
     @autoreleasepool {
+#else
+    {
+#endif
         // Pre-scan for --wordlist so the wordlist can be loaded before option parsing.
         std::string wlpath;
         for (int i = 1; i < argc; ++i) {
@@ -3208,7 +3245,11 @@ int main(int argc, char **argv) {
         // use the CPU/GPU-PBKDF2 consumer below.
         bool secp_gpu_path = !opt.cpu_pbkdf2 && opt.mode == "target"
                              && !target.is_xpub && !chain_is_ed25519(chain);
+#if !BLOODHOUND_HAS_METAL
+        secp_gpu_path = false; // no Metal backend in this build
+#endif
         if (secp_gpu_path) {
+#if BLOODHOUND_HAS_METAL
             GpuSecp gpu;
             if (!gpu.init(argv[0])) return 1;
             GpuPbkdf2 pbk;
@@ -3316,6 +3357,10 @@ int main(int argc, char **argv) {
             std::cerr << "No match in scanned range. scanned=" << count
                       << " checksum_matches=" << cs_matches << " elapsed=" << el << "s\n";
             return 1;
+#else
+            std::cerr << "This build was compiled without Metal; use --cpu-pbkdf2 or a Metal-enabled macOS build.\n";
+            return 2;
+#endif
         }
 
         // Defaults. Keep dispatches short enough for macOS GPU watchdog and
@@ -3346,6 +3391,7 @@ int main(int argc, char **argv) {
             if (opt.mode == "scan" && limit > 0) capacity = std::max<uint64_t>(capacity, std::min<uint64_t>(limit, 1ull << 20));
         }
 
+#if BLOODHOUND_HAS_METAL
         // Metal setup.
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::cerr << "No Metal device available\n"; return 1; }
@@ -3700,6 +3746,72 @@ int main(int argc, char **argv) {
             }
         }
 
+#else
+        // CPU fallback scan/target path (portable build / no Metal).
+        (void)stop_at_limit;
+        const uint64_t total = count;
+        auto t_begin = std::chrono::steady_clock::now();
+        uint64_t done_ctr = 0;
+        uint64_t checksum_matches_local = 0;
+        uint64_t printed_local = 0;
+        bool found_local = false;
+        std::string found_phrase_local;
+        std::string found_path_local;
+        DerivedResult found_result_local;
+        for (uint64_t i = 0; i < total; ++i) {
+            if (opt.seconds > 0) {
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+                if (elapsed >= opt.seconds) break;
+            }
+            uint64_t ctr = opt.start + i;
+            if (!checksum_valid_ctr(ctr, cfg)) { done_ctr++; continue; }
+            checksum_matches_local++;
+            std::string phrase;
+            phrase_into(ctr, cfg, phrase);
+            if (opt.mode == "scan") {
+                std::cout << "match[" << printed_local << "] ctr=" << ctr << " " << phrase << "\n";
+                std::cout << std::flush;
+                printed_local++;
+                if (opt.have_limit && printed_local >= limit) { done_ctr = i + 1; break; }
+            } else {
+                // target (CPU-only portable path): derive and compare per-candidate.
+                unsigned char seed[64];
+                if (!mnemonic_to_seed(phrase, seed)) { done_ctr = i + 1; continue; }
+                for (size_t pi = 0; pi < paths.size(); ++pi) {
+                    DerivedResult dr;
+                    if (!derive_chain(seed, chain, addr_type, paths[pi], path_strs[pi], dr, target.is_xpub)) continue;
+                    if (derived_matches(dr, target)) { found_local=true; found_phrase_local=phrase; found_path_local=dr.path; found_result_local=dr; break; }
+                }
+                if (found_local) { done_ctr = i + 1; break; }
+            }
+            done_ctr = i + 1;
+            if ((i & 0xFFFF) == 0 && !opt.quiet) {
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+                double rate = elapsed>0 ? (double)done_ctr/elapsed : 0.0;
+                std::cerr << "progress scanned=" << done_ctr << " matches=" << checksum_matches_local << " rate=" << (rate/1e6) << " M/s\n";
+            }
+        }
+        {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+            double rate = (elapsed > 0) ? (double)done_ctr / elapsed : 0.0;
+            if (found_local) {
+                print_found(found_phrase_local, chain, addr_type, found_path_local, found_result_local);
+                return 0;
+            }
+            if (opt.mode == "target") {
+                std::cerr << "No match in scanned range. scanned=" << done_ctr
+                          << " checksum_matches=" << checksum_matches_local
+                          << " elapsed=" << elapsed << "s rate=" << (rate / 1e6) << " M/s\n";
+                return 1;
+            }
+            if (!opt.quiet) {
+                std::cerr << "Done. scanned=" << done_ctr << " checksum_matches=" << checksum_matches_local
+                          << " elapsed=" << elapsed << "s rate=" << (rate / 1e6) << " M/s\n";
+            }
+            return 0;
+        }
+#endif
+#if BLOODHOUND_HAS_METAL
         if (found) {
             print_found(found_phrase, chain, addr_type, found_path, found_result);
             return 0;
@@ -3719,5 +3831,6 @@ int main(int argc, char **argv) {
                       << " MH/s\n";
         }
         return 0;
+#endif
     }
 }

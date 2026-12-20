@@ -17,11 +17,18 @@ Bloodhound is a BIP-39 recovery tool for 12/24-word phrases. It scans checksum-v
 
 ## Install
 
+### macOS (Metal)
 ```sh
 ./build.sh
 ```
+Requires Xcode command-line tools, plus Homebrew `openssl@3` and `libsodium`.
 
-Requires macOS with Xcode command-line tools, plus Homebrew `openssl@3` and `libsodium`. The Metal kernels compile at runtime.
+### Portable CPU build (Linux / Windows / Termux)
+```sh
+cmake -S . -B build -DBLOODHOUND_PORTABLE=ON
+cmake --build build -j
+```
+Requires a C++17 compiler, OpenSSL, and libsodium. The portable build runs CPU-only (no Metal/CUDA yet); GPU backends are being added.
 
 ## Usage
 

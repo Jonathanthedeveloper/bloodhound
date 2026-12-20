@@ -11,3 +11,8 @@ checkpoint
 
 # macOS
 .DS_Store
+
+# CMake build dirs
+/build/
+/build-*/
+/bloodhound_cpu_test
