@@ -26,7 +26,7 @@ unknown.
 - **Address matching.** Match derived addresses or account xpubs across 22 chains, including EVM, Bitcoin, Solana, Cosmos, and more.
 - **Anagram recovery.** Reorder a known bag of words when you have the words but not the order.
 - **Resumable shards.** Long-running scripts checkpoint progress and split work across machines.
-- **Bundle of wordlists.** English, Spanish, French, Italian, Portuguese, Czech, Japanese, Korean, and Chinese wordlists live in `wordlists/`.
+- **Bundle of wordlists.** The eight official BIP-39 wordlists (English, Spanish, French, Italian, Portuguese, Czech, Japanese, Korean) live in `wordlists/`.
 
 ## Install
 
@@ -78,7 +78,7 @@ share the `0x...` address and derivation path.
 By default the tool loads `english.txt` from the `wordlists/` folder next
 to the executable. Pass `--wordlist NAME` to use one of the other bundled
 wordlists (e.g. `spanish`, `french`, `italian`, `portuguese`, `czech`,
-`japanese`, `korean`, `chinese_simplified`, `chinese_traditional`) or
+`japanese`, `korean`) or
 `--wordlist PATH` to use any other 2048-word BIP-39 wordlist file (e.g. from
 [bitcoin/bips](https://github.com/bitcoin/bips/tree/master/bip-0039)).
 The wordlists are bundled in the `wordlists/` folder next to the executable,

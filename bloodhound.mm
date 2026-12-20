@@ -1550,7 +1550,6 @@ struct Options {
     std::string bag;    // anagram mode: pool of words to permute over the blanks
     std::string xpub;   // target: match against an account extended public key
     uint32_t gap = 0;   // target: also try address indices 0..gap (last path element)
-    bool gpu_secp = false; // target: derive secp256k1 keys on the GPU (batched EC)
     std::string wordlist;  // --wordlist PATH: use PATH instead of <exe-dir>/english.txt
 };
 
@@ -1597,7 +1596,6 @@ static void usage(const char *argv0) {
         << "                     the wordlists are bundled in <exe-dir>/wordlists) or any\n"
         << "                     2048-word BIP-39 wordlist file) from\n"
         << "                     https://github.com/bitcoin/bips under bip-0039/\n"
-        << "  --gpu-secp         deprecated no-op: the GPU secp path is now default\n"
         << "  --quiet            suppress progress lines\n"
         << "  --info             print the template's candidate count and exit\n";
 }
@@ -2785,7 +2783,6 @@ int main(int argc, char **argv) {
             else if (a == "--capacity") opt.capacity = need_u64("--capacity");
             else if (a == "--threads") opt.grid_threads = (uint32_t)need_u64("--threads");
             else if (a == "--cpu-pbkdf2") opt.cpu_pbkdf2 = true;
-            else if (a == "--gpu-secp") opt.gpu_secp = true;
             else if (a == "--info") opt.info = true;
             else if (a == "--forever" || a == "--infinite") opt.forever = true;
             else if (a == "--quiet") opt.quiet = true;
