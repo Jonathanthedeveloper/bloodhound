@@ -28,6 +28,46 @@ uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties& props,
     return UINT32_MAX;
 }
 
+bool create_instance(VkInstance& out) {
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "bloodhound";
+    app.apiVersion = VK_API_VERSION_1_1;
+
+    // Portability drivers (MoltenVK on macOS, etc.) are only enumerated when
+    // the app opts in to VK_KHR_portability_enumeration.
+    bool have_portability = false;
+#ifdef VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+    uint32_t next_count = 0;
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &next_count, nullptr) == VK_SUCCESS) {
+        std::vector<VkExtensionProperties> exts(next_count);
+        if (vkEnumerateInstanceExtensionProperties(nullptr, &next_count, exts.data()) == VK_SUCCESS) {
+            for (const auto& e : exts) {
+                if (strcmp(e.extensionName, "VK_KHR_portability_enumeration") == 0) {
+                    have_portability = true;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    static const char* portability_ext = "VK_KHR_portability_enumeration";
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+#ifdef VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+    if (have_portability) {
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        ici.enabledExtensionCount = 1;
+        ici.ppEnabledExtensionNames = &portability_ext;
+    }
+#else
+    (void)have_portability;
+    (void)portability_ext;
+#endif
+    return vkCreateInstance(&ici, nullptr, &out) == VK_SUCCESS;
+}
+
 class VulkanComputeBackend : public ComputeBackend {
 public:
     VulkanComputeBackend() : caps_(vulkan_caps()) {}
@@ -54,14 +94,7 @@ public:
         std::vector<uint32_t> spv((fsz + 3) / 4);
         f.read(reinterpret_cast<char*>(spv.data()), (std::streamsize)fsz);
 
-        VkApplicationInfo app{};
-        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-        app.pApplicationName = "bloodhound";
-        app.apiVersion = VK_API_VERSION_1_1;
-        VkInstanceCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-        ici.pApplicationInfo = &app;
-        if (vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) return false;
+        if (!create_instance(instance_)) return false;
 
         uint32_t ndev = 0;
         if (vkEnumeratePhysicalDevices(instance_, &ndev, nullptr) != VK_SUCCESS || ndev == 0) return false;
@@ -526,15 +559,8 @@ private:
 } // namespace
 
 bool vulkan_available() {
-    VkApplicationInfo app{};
-    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pApplicationName = "bloodhound";
-    app.apiVersion = VK_API_VERSION_1_1;
-    VkInstanceCreateInfo ici{};
-    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    ici.pApplicationInfo = &app;
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    if (!create_instance(inst)) return false;
     uint32_t ndev = 0;
     bool ok = (vkEnumeratePhysicalDevices(inst, &ndev, nullptr) == VK_SUCCESS && ndev > 0);
     vkDestroyInstance(inst, nullptr);

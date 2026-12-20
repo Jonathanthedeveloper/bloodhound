@@ -30,6 +30,13 @@ cmake --build build -j
 ```
 Auto-detects available GPU backends (Metal on macOS, CUDA if `nvcc` is present, Vulkan if the Vulkan SDK + `glslc`/`glslangValidator` are present, and OpenCL if OpenCL headers/ICD are present). Requires a C++17 compiler, OpenSSL, and libsodium.
 
+On macOS, the Vulkan backend can run on top of Metal via MoltenVK:
+```sh
+brew install vulkan-headers vulkan-loader molten-vk vulkan-tools
+cmake -S . -B build-vk -DBLOODHOUND_VULKAN=ON -DCMAKE_PREFIX_PATH=/opt/homebrew
+cmake --build build-vk -j
+```
+
 ### Portable CPU-only build (Linux / Windows / Termux)
 ```sh
 cmake -S . -B build -DBLOODHOUND_PORTABLE=ON
