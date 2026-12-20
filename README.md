@@ -78,6 +78,24 @@ GPU backends accelerate secp256k1 public-key derivation with a batched comb kern
 # Generate checksum-valid phrases
 ./bloodhound generate --words 12 --count 10
 
+# Generate with machine-readable output
+./bloodhound generate --count 100 --format jsonl
+./bloodhound generate --count 100 --format json
+./bloodhound generate --count 100 --format csv
+
+# Write generated phrases to a file (created with mode 0600)
+./bloodhound generate --count 100 --output candidates.txt
+
+# Reproducible generation via --seed
+./bloodhound generate --seed 42 --count 10
+
+# Choose 128 or 256 entropy bits (12 or 24 words)
+./bloodhound generate --entropy 128 --count 10
+./bloodhound generate --entropy 256 --count 10
+
+# Use a bundled wordlist language
+./bloodhound generate --language spanish --count 10
+
 # Check / derive a complete phrase (optional BIP-39 passphrase)
 ./bloodhound check  --phrase "word1 ... word12"
 ./bloodhound derive --phrase "word1 ... word12" --passphrase "optional" --chain ethereum
@@ -91,6 +109,21 @@ GPU backends accelerate secp256k1 public-key derivation with a batched comb kern
 ```
 
 Run `./bloodhound --help` for the full flag list.
+
+### Output formats and destinations
+
+`generate` supports `--format text|json|jsonl|csv` (default `text`) and
+`--output PATH` (default `-` for stdout). File output is created with mode
+`0600` because generated mnemonics are secrets.
+
+- `text`: one phrase per line.
+- `jsonl`: one JSON object per line, e.g.
+  `{"type":"mnemonic","words":"abandon ... about"}`
+- `json`: a single JSON array of those objects.
+- `csv`: one phrase per line.
+
+`--entropy 128|256` selects 12 or 24 words, and `--seed N` makes
+generation reproducible from counter `N`.
 
 ## Reference
 

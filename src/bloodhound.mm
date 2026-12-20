@@ -44,6 +44,10 @@
 #include <pthread.h>
 #include <sys/qos.h>
 #endif
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -773,6 +777,85 @@ static void print_found(const std::string &phrase, ChainKind chain, AddrType add
         std::cerr << "warning: output contains private keys and recovery material\n";
 }
 
+enum class OutputFormat {
+    Text,
+    Json,
+    Jsonl,
+    Csv
+};
+
+// Output destination for machine-readable command output.
+// --output PATH opens the file with restrictive permissions (0600);
+// the default is stdout.
+class OutputTarget {
+public:
+    std::ostream* out;
+    std::ofstream file;
+    bool owns_file;
+    OutputTarget() : out(&std::cout), owns_file(false) {}
+    explicit OutputTarget(const std::string& path) {
+        if (path.empty() || path == "-") {
+            out = &std::cout;
+            owns_file = false;
+            return;
+        }
+        file.open(path, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            std::cerr << "Cannot open output file: " << path << "\n";
+            std::exit(1);
+        }
+        chmod(path.c_str(), 0600);
+        out = &file;
+        owns_file = true;
+    }
+    ~OutputTarget() {
+        if (owns_file) file.close();
+    }
+};
+
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    out += buf;
+                } else {
+                    out += (char)c;
+                }
+        }
+    }
+    return out;
+}
+
+static void write_phrase_text(std::ostream& os, const std::string& phrase) {
+    os << phrase << "\n";
+}
+
+static void write_phrase_jsonl(std::ostream& os, const std::string& phrase) {
+    os << "{\"type\":\"mnemonic\",\"words\":\"" << json_escape(phrase) << "\"}" << "\n";
+}
+
+static void write_phrases_json(std::ostream& os, const std::vector<std::string>& phrases) {
+    os << "[";
+    for (size_t i = 0; i < phrases.size(); ++i) {
+        if (i) os << ",";
+        os << "{\"type\":\"mnemonic\",\"words\":\"" << json_escape(phrases[i]) << "\"}";
+    }
+    os << "]" << "\n";
+}
+
+static void write_phrase_csv(std::ostream& os, const std::string& phrase) {
+    os << phrase << "\n";
+}
+
 struct Options {
     std::string mode;
     std::string target;
@@ -805,6 +888,12 @@ struct Options {
     uint32_t gap = 0;   // target: also try address indices 0..gap (last path element)
     std::string wordlist;  // --wordlist PATH: use PATH instead of <exe-dir>/english.txt
     std::string backend = "auto"; // auto|cpu|metal
+    OutputFormat format = OutputFormat::Text;
+    std::string output = "-";
+    std::string input = "";
+    int entropy = 0;
+    uint64_t seed = 0;
+    bool have_seed = false;
 };
 
 static void usage(const char *argv0) {
@@ -861,6 +950,12 @@ static void usage(const char *argv0) {
         << "                     the wordlists are bundled in <exe-dir>/wordlists) or any\n"
         << "                     2048-word BIP-39 wordlist file) from\n"
         << "                     https://github.com/bitcoin/bips under bip-0039/\n"
+        << "  --format text|json|jsonl|csv   output format (generate; default text)\n"
+        << "  --output PATH|-                 output file or stdout (default -)\n"
+        << "  --entropy 128|256               entropy bits for generate (implies --words 12|24)\n"
+        << "  --language NAME                BIP-39 wordlist language (english, spanish, ...)\n"
+        << "  --seed N                       reproducible generation start counter\n"
+        << "  --input PATH|-                 read one phrase for check from input\n"
         << "  --quiet            suppress progress lines\n"
         << "  --info             print the template's candidate count and exit\n"
         << "\nSecurity: command-line --phrase/--passphrase values can appear in shell\n"
@@ -1609,7 +1704,8 @@ int main(int argc, char **argv) {
 #else
     {
 #endif
-        // Pre-scan for --wordlist so the wordlist can be loaded before option parsing.
+        // Pre-scan for --wordlist / --language so the wordlist can be loaded
+        // before option parsing.
         std::string wlpath;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -1617,6 +1713,10 @@ int main(int argc, char **argv) {
                 if (i + 1 < argc) wlpath = argv[++i];
             } else if (a.rfind("--wordlist=", 0) == 0) {
                 wlpath = a.substr(11);
+            } else if (a == "--language") {
+                if (i + 1 < argc) wlpath = argv[++i];
+            } else if (a.rfind("--language=", 0) == 0) {
+                wlpath = a.substr(10);
             }
         }
         if (!load_wordlist(argv[0], wlpath)) return 1;
@@ -1674,6 +1774,56 @@ int main(int argc, char **argv) {
                 } else {
                     opt.phrase = val;
                 }
+            } else if (a == "--format") {
+                std::string val = need("--format");
+                if (val == "text") opt.format = OutputFormat::Text;
+                else if (val == "json") opt.format = OutputFormat::Json;
+                else if (val == "jsonl") opt.format = OutputFormat::Jsonl;
+                else if (val == "csv") opt.format = OutputFormat::Csv;
+                else {
+                    std::cerr << "Invalid --format: " << val << " (expected text|json|jsonl|csv)\n";
+                    return 2;
+                }
+            } else if (a.rfind("--format=", 0) == 0) {
+                std::string val = a.substr(9);
+                if (val == "text") opt.format = OutputFormat::Text;
+                else if (val == "json") opt.format = OutputFormat::Json;
+                else if (val == "jsonl") opt.format = OutputFormat::Jsonl;
+                else if (val == "csv") opt.format = OutputFormat::Csv;
+                else {
+                    std::cerr << "Invalid --format: " << val << " (expected text|json|jsonl|csv)\n";
+                    return 2;
+                }
+            } else if (a == "--output") opt.output = need("--output");
+            else if (a.rfind("--output=", 0) == 0) opt.output = a.substr(9);
+            else if (a == "--entropy") {
+                std::string val = need("--entropy");
+                if (val == "128") opt.entropy = 128;
+                else if (val == "256") opt.entropy = 256;
+                else {
+                    std::cerr << "Invalid --entropy: " << val << " (expected 128 or 256)\n";
+                    return 2;
+                }
+            } else if (a.rfind("--entropy=", 0) == 0) {
+                std::string val = a.substr(10);
+                if (val == "128") opt.entropy = 128;
+                else if (val == "256") opt.entropy = 256;
+                else {
+                    std::cerr << "Invalid --entropy: " << val << " (expected 128 or 256)\n";
+                    return 2;
+                }
+            } else if (a == "--seed") {
+                opt.seed = need_u64("--seed");
+                opt.have_seed = true;
+            } else if (a.rfind("--seed=", 0) == 0) {
+                opt.seed = parse_val_u64("--seed", a.substr(7));
+                opt.have_seed = true;
+            } else if (a == "--input") opt.input = need("--input");
+            else if (a.rfind("--input=", 0) == 0) opt.input = a.substr(8);
+            else if (a == "--language") {
+                (void)need("--language");
+            } else if (a.rfind("--language=", 0) == 0) {
+                (void)a.substr(10);
             } else if (a == "--wordlist") opt.wordlist = need("--wordlist");
             else if (a.rfind("--wordlist=", 0) == 0) opt.wordlist = a.substr(11);
             else if (a == "--template") opt.tmpl = need("--template");
@@ -1743,6 +1893,15 @@ int main(int argc, char **argv) {
             return run_fe_selftest(argv[0], n) ? 0 : 1;
         }
         if (opt.mode == "derive" || opt.mode == "check") {
+            if (opt.phrase.empty() && !opt.input.empty()) {
+                std::ifstream in(opt.input == "-" ? "/dev/stdin" : opt.input);
+                std::string line;
+                if (!std::getline(in, line)) {
+                    std::cerr << "Failed to read phrase from input\n";
+                    return 2;
+                }
+                opt.phrase = line;
+            }
             if (opt.phrase.empty()) { std::cerr << "--phrase required\n"; return 2; }
             std::vector<int> idx;
             std::string bad_word;
@@ -1877,8 +2036,11 @@ int main(int argc, char **argv) {
 
         if (opt.mode == "gen" || opt.mode == "generate") {
             int nwords = opt.word_count;
+            if (opt.entropy == 128) nwords = 12;
+            else if (opt.entropy == 256) nwords = 24;
+            if (nwords == 0) nwords = 12; // default: 12 words (128 bits)
             if (nwords != 12 && nwords != 24) {
-                std::cerr << "generate needs --words 12 or 24\n";
+                std::cerr << "generate needs --words 12 or 24 or --entropy 128|256\n";
                 return 2;
             }
             int ent_len = (nwords == 12) ? 16 : 32;
@@ -1888,11 +2050,14 @@ int main(int argc, char **argv) {
                 count = UINT64_MAX;
                 limit = UINT64_MAX;
             }
+            uint64_t start = opt.have_seed ? opt.seed : opt.start;
             // Keep start + done-1 within uint64_t unless wrapping forever.
             if (!opt.forever) {
-                uint64_t max_count = (opt.start == 0) ? UINT64_MAX : (UINT64_MAX - opt.start + 1);
+                uint64_t max_count = (start == 0) ? UINT64_MAX : (UINT64_MAX - start + 1);
                 if (count > max_count) count = max_count;
             }
+            OutputTarget target(opt.output);
+            std::vector<std::string> json_phrases;
             auto t0 = std::chrono::steady_clock::now();
             uint64_t printed = 0;
             double last_report = 0.0;
@@ -1903,7 +2068,7 @@ int main(int argc, char **argv) {
                         std::chrono::steady_clock::now() - t0).count();
                 }
                 if (opt.seconds > 0 && elapsed >= opt.seconds) break;
-                uint64_t ctr = opt.start + done;
+                uint64_t ctr = start + done;
                 unsigned char entropy[32];
                 memset(entropy, 0, sizeof(entropy));
                 for (int i = 0; i < 8; ++i) {
@@ -1929,9 +2094,22 @@ int main(int argc, char **argv) {
                     if (w) phrase.push_back(' ');
                     phrase += g_words[(size_t)v];
                 }
-                std::cout << phrase << "\n";
-                if (!std::cout) {
-                    std::cerr << "generate: write error on stdout (closed pipe or disk full)\n";
+                switch (opt.format) {
+                    case OutputFormat::Text:
+                        write_phrase_text(*target.out, phrase);
+                        break;
+                    case OutputFormat::Jsonl:
+                        write_phrase_jsonl(*target.out, phrase);
+                        break;
+                    case OutputFormat::Csv:
+                        write_phrase_csv(*target.out, phrase);
+                        break;
+                    case OutputFormat::Json:
+                        json_phrases.push_back(phrase);
+                        break;
+                }
+                if (!target.out) {
+                    std::cerr << "generate: write error on output target (closed pipe or disk full)\n";
                     return 1;
                 }
                 ++printed;
@@ -1942,6 +2120,9 @@ int main(int argc, char **argv) {
                               << " phrases/s last_ctr=" << ctr << "\n";
                     std::cout.flush();
                 }
+            }
+            if (opt.format == OutputFormat::Json) {
+                write_phrases_json(*target.out, json_phrases);
             }
             if (!opt.quiet) {
                 double elapsed = std::chrono::duration<double>(

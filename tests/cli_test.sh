@@ -663,5 +663,38 @@ if [ ! -e "$CP_MATCH" ]; then ok "target checkpoint removed after match"; else b
 if [ ! -e "$CP_MATCH.tmp" ]; then ok "no target checkpoint .tmp left after match"; else bad "no target checkpoint .tmp left after match"; fi
 
 echo ""
+echo "== generate output formats, --output, --seed, --entropy, --language, and --input =="
+run_cmd "generate jsonl format" 0 "$OUT" "$ERR" -- "$BIN" generate --count 2 --format jsonl --quiet
+n=$(wc -l < "$OUT")
+n=$((n))
+expect_eq "jsonl line count" "2" "$n"
+expect_contains "jsonl first record" "$(cat "$OUT")" '{"type":"mnemonic","words":"'
+run_cmd "generate json format" 0 "$OUT" "$ERR" -- "$BIN" generate --count 2 --format json --quiet
+expect_contains "json array" "$(cat "$OUT")" "[{"
+run_cmd "generate csv format" 0 "$OUT" "$ERR" -- "$BIN" generate --count 2 --format csv --quiet
+n=$(wc -l < "$OUT")
+n=$((n))
+expect_eq "csv line count" "2" "$n"
+GENOUT="$tmpdir/gen_out.txt"
+run_cmd "generate --output file" 0 "$OUT" "$ERR" -- "$BIN" generate --count 2 --output "$GENOUT" --quiet
+if [ -f "$GENOUT" ]; then ok "generate output file exists"; else bad "generate output file exists"; fi
+n=$(wc -l < "$GENOUT")
+n=$((n))
+expect_eq "output file line count" "2" "$n"
+run_cmd "generate --seed first" 0 "$OUT" "$ERR" -- "$BIN" generate --seed 42 --count 2 --format jsonl --quiet
+cp "$OUT" "$tmpdir/seed1.txt"
+run_cmd "generate --seed second" 0 "$OUT" "$ERR" -- "$BIN" generate --seed 42 --count 2 --format jsonl --quiet
+expect_eq "seed reproducibility" "$(cat "$tmpdir/seed1.txt")" "$(cat "$OUT")"
+run_cmd "generate --entropy 128" 0 "$OUT" "$ERR" -- "$BIN" generate --entropy 128 --count 1 --format jsonl --quiet
+expect_contains "entropy 128 uses 12 words" "$(cat "$OUT")" '"words":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"'
+run_cmd "generate --entropy 256" 0 "$OUT" "$ERR" -- "$BIN" generate --entropy 256 --count 1 --format jsonl --quiet
+expect_contains "entropy 256 uses 24 words" "$(cat "$OUT")" '"words":"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"'
+printf '%s\n' "$MNEMONIC" > "$tmpdir/phrase.txt"
+run_cmd "check --input file" 0 "$OUT" "$ERR" -- "$BIN" check --input "$tmpdir/phrase.txt"
+expect_contains "check --input validates phrase" "$(cat "$OUT")" "checksum: VALID"
+"$BIN" generate --count 1 --quiet > "$tmpdir/piped.txt"
+run_cmd_stdin "generate piped to check --input -" 0 "$OUT" "$ERR" "$tmpdir/piped.txt" -- "$BIN" check --input -
+
+echo ""
 echo "Results: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
