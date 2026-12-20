@@ -11,7 +11,10 @@ if(BLOODHOUND_PORTABLE)
   set(BLOODHOUND_METAL OFF)
 endif()
 
-set(BLOODHOUND_SRC bloodhound.mm cpu_backend.cpp)
+set(BLOODHOUND_SRC bloodhound.mm cpu_backend.cpp backend.cpp)
+if(APPLE AND BLOODHOUND_METAL)
+  list(APPEND BLOODHOUND_SRC metal_backend.mm)
+endif()
 
 add_executable(bloodhound ${BLOODHOUND_SRC})
 
