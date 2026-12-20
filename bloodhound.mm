@@ -55,6 +55,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "util.h"
 
 struct FieldMap {
     uint32_t w0, shr0, mask0, shl0;
@@ -217,16 +218,6 @@ static bool parse_u64(const std::string &s, uint64_t &out) {
     return true;
 }
 
-static std::string hex32(const unsigned char *p, size_t n) {
-    static const char *h = "0123456789abcdef";
-    std::string s;
-    s.resize(n * 2);
-    for (size_t i = 0; i < n; ++i) {
-        s[2 * i] = h[p[i] >> 4];
-        s[2 * i + 1] = h[p[i] & 15];
-    }
-    return s;
-}
 
 enum ChainKind {
     CHAIN_SOLANA = 0,
