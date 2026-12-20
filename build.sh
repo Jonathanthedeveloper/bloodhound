@@ -1,15 +1,35 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
 
-clang++ -std=c++17 -O3 -fobjc-arc -Wno-deprecated-declarations bloodhound.mm metal_backend.mm cpu_backend.cpp backend.cpp -o bloodhound \
-  -framework Metal -framework Foundation \
-  -I/opt/homebrew/opt/openssl@3/include \
-  -L/opt/homebrew/opt/openssl@3/lib -lcrypto \
-  -I/opt/homebrew/opt/libsodium/include \
-  -L/opt/homebrew/opt/libsodium/lib -lsodium \
-  -Wl,-rpath,/opt/homebrew/opt/openssl@3/lib \
-  -Wl,-rpath,/opt/homebrew/opt/libsodium/lib \
-  -pthread
+OPENSSL_CFLAGS=""
+OPENSSL_LIBS="-lcrypto"
+SODIUM_CFLAGS=""
+SODIUM_LIBS="-lsodium"
+
+if command -v pkg-config >/dev/null 2>&1; then
+  OPENSSL_CFLAGS="$(pkg-config --cflags openssl 2>/dev/null || true)"
+  OPENSSL_LIBS="$(pkg-config --libs openssl 2>/dev/null || echo -lcrypto)"
+  SODIUM_CFLAGS="$(pkg-config --cflags libsodium 2>/dev/null || true)"
+  SODIUM_LIBS="$(pkg-config --libs libsodium 2>/dev/null || echo -lsodium)"
+elif command -v brew >/dev/null 2>&1; then
+  OSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || true)"
+  if [ -n "$OSSL_PREFIX" ]; then
+    OPENSSL_CFLAGS="-I$OSSL_PREFIX/include"
+    OPENSSL_LIBS="-L$OSSL_PREFIX/lib -lcrypto"
+  fi
+  SODIUM_PREFIX="$(brew --prefix libsodium 2>/dev/null || true)"
+  if [ -n "$SODIUM_PREFIX" ]; then
+    SODIUM_CFLAGS="-I$SODIUM_PREFIX/include"
+    SODIUM_LIBS="-L$SODIUM_PREFIX/lib -lsodium"
+  fi
+fi
+
+clang++ -std=c++17 -O3 -Wall -Wextra -pedantic -pthread \
+  src/bloodhound.mm src/metal_backend.mm src/cpu_backend.cpp src/backend.cpp \
+  -o bloodhound \
+  -framework Foundation -framework Metal \
+  $OPENSSL_CFLAGS $OPENSSL_LIBS $SODIUM_CFLAGS $SODIUM_LIBS \
+  -DBLOODHOUND_USE_METAL=1
 
 echo "built ./bloodhound"

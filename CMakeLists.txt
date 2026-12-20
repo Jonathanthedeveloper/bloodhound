@@ -11,12 +11,17 @@ if(BLOODHOUND_PORTABLE)
   set(BLOODHOUND_METAL OFF)
 endif()
 
-set(BLOODHOUND_SRC bloodhound.mm cpu_backend.cpp backend.cpp)
+set(BLOODHOUND_SRC
+  src/bloodhound.mm
+  src/cpu_backend.cpp
+  src/backend.cpp
+)
 if(APPLE AND BLOODHOUND_METAL)
-  list(APPEND BLOODHOUND_SRC metal_backend.mm)
+  list(APPEND BLOODHOUND_SRC src/metal_backend.mm)
 endif()
 
 add_executable(bloodhound ${BLOODHOUND_SRC})
+target_include_directories(bloodhound PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 find_package(OpenSSL REQUIRED)
 find_package(PkgConfig QUIET)
@@ -49,13 +54,17 @@ target_link_libraries(bloodhound PRIVATE OpenSSL::Crypto ${SODIUM_LIBRARIES})
 
 if(APPLE AND BLOODHOUND_METAL)
   enable_language(OBJCXX)
-  set_source_files_properties(bloodhound.mm PROPERTIES LANGUAGE OBJCXX)
+  set_source_files_properties(src/bloodhound.mm PROPERTIES LANGUAGE OBJCXX)
+  if(TARGET bloodhound)
+    # metal_backend.mm is only present in this branch/config
+  endif()
+  set_source_files_properties(src/metal_backend.mm PROPERTIES LANGUAGE OBJCXX)
   target_compile_definitions(bloodhound PRIVATE BLOODHOUND_USE_METAL=1)
   target_compile_options(bloodhound PRIVATE -fobjc-arc -Wno-deprecated-declarations)
   target_link_libraries(bloodhound PRIVATE "-framework Metal" "-framework Foundation")
 else()
   # Compile .mm as plain C++ on non-Apple or portable builds.
-  set_source_files_properties(bloodhound.mm PROPERTIES LANGUAGE CXX)
+  set_source_files_properties(src/bloodhound.mm PROPERTIES LANGUAGE CXX)
   target_compile_definitions(bloodhound PRIVATE BLOODHOUND_USE_METAL=0)
 endif()
 
