@@ -221,6 +221,61 @@ bool run_secp_selftest(const std::string &exe, int n) {
     }
 }
 
+// Batched secp256k1 address derivation for a chunk of `n` seeds along one path.
+// BIP32 CKD (HMAC-SHA512) and affine conversion run on the CPU in parallel; all
+// EC scalar multiplies (non-hardened parent pubkeys + final pubkey) are batched
+// onto the GPU. Fills out_addr[i] with each candidate's address ("" on failure).
+bool gpu_secp_addresses(GpuSecp &gpu, const unsigned char *seeds, size_t n,
+                               const std::vector<PathStep> &path, ChainKind chain,
+                               AddrType addr_type, unsigned nthreads,
+                               std::vector<std::string> &out_addr) {
+    std::vector<unsigned char> priv(n * 32), cc(n * 32), jac(n * 96);
+    std::vector<uint8_t> okv(n, 1);
+    parallel_for(n, nthreads, [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i)
+            if (!bip32_master(seeds + i * 64, &priv[i * 32], &cc[i * 32])) okv[i] = 0;
+    });
+    for (const auto &step : path) {
+        if (step.hardened) {
+            parallel_for(n, nthreads, [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; ++i) {
+                    if (!okv[i]) continue;
+                    unsigned char nk[32], nch[32];
+                    if (!bip32_ckd(&priv[i * 32], &cc[i * 32], step.index, true, nk, nch)) { okv[i] = 0; continue; }
+                    memcpy(&priv[i * 32], nk, 32); memcpy(&cc[i * 32], nch, 32);
+                }
+            });
+        } else {
+            if (!gpu.scalarmult(priv.data(), n, jac.data())) return false;
+            parallel_for(n, nthreads, [&](size_t a, size_t b) {
+                for (size_t i = a; i < b; ++i) {
+                    if (!okv[i]) continue;
+                    unsigned char X[32], Y[32];
+                    if (!jac_to_affine(&jac[i * 96], X, Y)) { okv[i] = 0; continue; }
+                    unsigned char cpub[33];
+                    cpub[0] = (unsigned char)(0x02 | (Y[31] & 1));
+                    memcpy(cpub + 1, X, 32);
+                    unsigned char nk[32], nch[32];
+                    if (!bip32_ckd_pub(&priv[i * 32], &cc[i * 32], step.index, cpub, nk, nch)) { okv[i] = 0; continue; }
+                    memcpy(&priv[i * 32], nk, 32); memcpy(&cc[i * 32], nch, 32);
+                }
+            });
+        }
+    }
+    if (!gpu.scalarmult(priv.data(), n, jac.data())) return false;
+    out_addr.assign(n, std::string());
+    parallel_for(n, nthreads, [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i) {
+            if (!okv[i]) continue;
+            unsigned char X[32], Y[32];
+            if (!jac_to_affine(&jac[i * 96], X, Y)) continue;
+            DerivedResult d;
+            if (secp_address_from_pub(chain, addr_type, X, Y, d)) out_addr[i] = d.address;
+        }
+    });
+    return true;
+}
+
 
 #endif
 

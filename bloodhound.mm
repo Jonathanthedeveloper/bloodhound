@@ -81,16 +81,7 @@ struct Params {
     uint64_t cand_stride[5]; // product of earlier radices (field 0 changes fastest)
 };
 
-// Must match SeedParams in sha256_scan.metal.
-struct SeedParams {
-    uint32_t stride;
-    uint32_t base;
-    uint32_t count;
-};
 
-static const size_t SEED_STRIDE = 256;  // bytes per password record (len + phrase)
-static const uint32_t SEED_TG = 128;    // threads per threadgroup for PBKDF2 kernel
-static const size_t SEED_CHUNK = 32768; // seeds per GPU PBKDF2 dispatch (~2 s on M5)
 
 #if BLOODHOUND_HAS_METAL
 struct SeedSlot {
@@ -220,43 +211,7 @@ static bool parse_u64(const std::string &s, uint64_t &out) {
 }
 
 
-enum ChainKind {
-    CHAIN_SOLANA = 0,
-    CHAIN_ETHEREUM,
-    CHAIN_BITCOIN,
-    CHAIN_LITECOIN,
-    CHAIN_DOGECOIN,
-    CHAIN_TRON,
-    CHAIN_BITCOIN_CASH,
-    CHAIN_COSMOS,
-    CHAIN_OSMOSIS,
-    CHAIN_AKASH,
-    CHAIN_CELESTIA,
-    CHAIN_NEUTRON,
-    CHAIN_KAVA,
-    CHAIN_TERRA,
-    CHAIN_SECRET,
-    CHAIN_CRONOS,
-    CHAIN_BNB_BEACON,
-    CHAIN_RIPPLE,
-    CHAIN_STELLAR,
-    CHAIN_SUI,
-    CHAIN_APTOS,
-    CHAIN_NEAR
-};
-
-enum AddrType {
-    ADDR_DEFAULT = 0,
-    ADDR_P2PKH,
-    ADDR_P2WPKH,
-    ADDR_P2SH_P2WPKH,
-    ADDR_CASHADDR
-};
-
-struct PathStep {
-    uint32_t index;
-    bool hardened;
-};
+#include "core_types.h"
 
 static std::vector<PathStep> parse_path_steps(const std::string &p) {
     std::vector<PathStep> out;
@@ -912,7 +867,7 @@ bool secp_pubkey(const unsigned char priv[32], unsigned char *out,
     return ok;
 }
 
-static bool bip32_master(const unsigned char seed[64], unsigned char key[32],
+bool bip32_master(const unsigned char seed[64], unsigned char key[32],
                          unsigned char chain[32]) {
     unsigned char I[64];
     if (!HMAC(EVP_sha512(), "Bitcoin seed", 12, seed, 64, I, nullptr)) return false;
@@ -921,7 +876,7 @@ static bool bip32_master(const unsigned char seed[64], unsigned char key[32],
     return true;
 }
 
-static bool bip32_ckd(const unsigned char parent_key[32], const unsigned char parent_chain[32],
+bool bip32_ckd(const unsigned char parent_key[32], const unsigned char parent_chain[32],
                       uint32_t index, bool hardened, unsigned char out_key[32],
                       unsigned char out_chain[32]) {
     uint32_t idx = hardened ? (index | 0x80000000u) : index;
@@ -1048,7 +1003,7 @@ static bool xpub_canonical(const std::string &ext, std::string &canonical) {
 
 // Non-hardened BIP32 child derivation using a precomputed parent compressed
 // public key (so the EC point multiply can be batched elsewhere, e.g. on GPU).
-static bool bip32_ckd_pub(const unsigned char parent_key[32], const unsigned char parent_chain[32],
+bool bip32_ckd_pub(const unsigned char parent_key[32], const unsigned char parent_chain[32],
                           uint32_t index, const unsigned char parent_cpub[33],
                           unsigned char out_key[32], unsigned char out_chain[32]) {
     unsigned char data[37];
@@ -1084,7 +1039,7 @@ static bool bip32_ckd_pub(const unsigned char parent_key[32], const unsigned cha
 
 // Convert a GPU Jacobian point (X,Y,Z, 32 big-endian bytes each) to affine
 // (X,Y). Returns false for the point at infinity (Z == 0).
-static bool jac_to_affine(const unsigned char jac[96], unsigned char outx[32], unsigned char outy[32]) {
+bool jac_to_affine(const unsigned char jac[96], unsigned char outx[32], unsigned char outy[32]) {
     BIGNUM *Z = BN_bin2bn(jac + 64, 32, nullptr);
     if (!Z) return false;
     if (BN_is_zero(Z)) { BN_free(Z); return false; }
@@ -1112,13 +1067,7 @@ struct TargetInfo {
     bool is_xpub = false;  // match against an account extended public key
 };
 
-struct DerivedResult {
-    std::string address;
-    std::string path;
-    unsigned char priv[32] = {0};
-    unsigned char pub[65] = {0};
-    size_t pub_len = 0;
-};
+
 
 static const char *chain_name(ChainKind c) {
     switch (c) {
@@ -1249,7 +1198,7 @@ static std::string default_path_for(ChainKind c, AddrType at) {
 // Derive a secp256k1 address from the affine public key (X,Y, 32 bytes each,
 // big-endian). Shared by the CPU path and the GPU-batched path so both produce
 // identical results. Fills out.address, out.pub, out.pub_len.
-static bool secp_address_from_pub(ChainKind chain, AddrType addr_type,
+bool secp_address_from_pub(ChainKind chain, AddrType addr_type,
                                   const uint8_t X[32], const uint8_t Y[32],
                                   DerivedResult &out) {
     if (chain == CHAIN_ETHEREUM || chain == CHAIN_TRON) {
@@ -2337,213 +2286,9 @@ bool run_fe_selftest(const std::string &exe, int n) {
 }
 #endif
 
-// Split [0,n) across `nthreads` and run body(begin,end) on each range.
-static void parallel_for(size_t n, unsigned nthreads,
-                         const std::function<void(size_t, size_t)> &body) {
-    if (nthreads <= 1 || n < 2048) { body(0, n); return; }
-    std::vector<std::thread> ts;
-    size_t chunk = (n + nthreads - 1) / nthreads;
-    for (unsigned t = 0; t < nthreads; ++t) {
-        size_t a = (size_t)t * chunk, b = std::min(n, a + chunk);
-        if (a >= b) break;
-        ts.emplace_back([&body, a, b] { body(a, b); });
-    }
-    for (auto &t : ts) t.join();
-}
 
-#if BLOODHOUND_HAS_METAL
-// GPU batched secp256k1 k*G: a reusable Metal context that maps N private keys
-// (32 big-endian bytes each) to N Jacobian points (96 bytes each).
-struct GpuSecp {
-    id<MTLDevice> device = nil;
-    id<MTLComputePipelineState> pso = nil;
-    id<MTLCommandQueue> queue = nil;
-    id<MTLBuffer> sbuf = nil, obuf = nil, cbuf = nil, tbuf = nil;
-    size_t cap = 0;
-    NSUInteger tg = 256;
-
-    bool init(const std::string &exe) {
-        device = MTLCreateSystemDefaultDevice();
-        if (!device) { std::cerr << "No Metal device\n"; return false; }
-        id<MTLLibrary> lib = load_secp_library(device, exe);
-        if (!lib) return false;
-        id<MTLFunction> fn = [lib newFunctionWithName:@"secp_pub_comb_kernel"];
-        if (!fn) { std::cerr << "secp_pub_comb_kernel not found\n"; return false; }
-        NSError *err = nil;
-        pso = [device newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) { std::cerr << "secp pipeline error\n"; return false; }
-        queue = [device newCommandQueue];
-        tg = std::min<NSUInteger>(256, pso.maxTotalThreadsPerThreadgroup);
-        cbuf = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        std::vector<unsigned char> tbl = build_comb_table();
-        tbuf = [device newBufferWithLength:tbl.size() options:MTLResourceStorageModeShared];
-        memcpy([tbuf contents], tbl.data(), tbl.size());
-        return true;
-    }
-    void ensure(size_t n) {
-        if (n <= cap) return;
-        cap = n;
-        sbuf = [device newBufferWithLength:cap * 32 options:MTLResourceStorageModeShared];
-        obuf = [device newBufferWithLength:cap * 96 options:MTLResourceStorageModeShared];
-    }
-    bool scalarmult(const unsigned char *privs, size_t n, unsigned char *jac_out) {
-        ensure(n);
-        memcpy([sbuf contents], privs, n * 32);
-        uint32_t cnt = (uint32_t)n;
-        memcpy([cbuf contents], &cnt, sizeof(cnt));
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:sbuf offset:0 atIndex:0];
-        [enc setBuffer:obuf offset:0 atIndex:1];
-        [enc setBuffer:cbuf offset:0 atIndex:2];
-        [enc setBuffer:tbuf offset:0 atIndex:3];
-        NSUInteger ng = (n + tg - 1) / tg;
-        [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if ([cb status] == MTLCommandBufferStatusError) return false;
-        memcpy(jac_out, [obuf contents], n * 96);
-        return true;
-    }
-};
-
-// GPU PBKDF2-HMAC-SHA512 context (bip39_seed_kernel from sha256_scan.metal),
-// used to offload a share of each window's seed derivation to the GPU while the
-// CPU cores derive the rest in parallel. begin() dispatches asynchronously so
-// the caller can run CPU PBKDF2 concurrently, then wait_copy() collects seeds.
-struct GpuPbkdf2 {
-    id<MTLDevice> device = nil;
-    id<MTLComputePipelineState> pso = nil;
-    id<MTLCommandQueue> queue = nil;
-    id<MTLBuffer> pwbuf = nil, seedbuf = nil, spbuf = nil;
-    id<MTLCommandBuffer> cb = nil;
-    size_t cap = 0, pending = 0;
-
-    bool init(const std::string &exe) {
-        device = MTLCreateSystemDefaultDevice();
-        if (!device) { std::cerr << "No Metal device\n"; return false; }
-        size_t slash = exe.find_last_of('/');
-        std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-        std::string path = dir + "/sha256_scan.metal";
-        std::ifstream kf(path);
-        if (!kf) { std::cerr << "Cannot open " << path << "\n"; return false; }
-        std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
-        NSError *e = nil;
-        MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
-        copts.mathMode = MTLMathModeFast;
-        id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()]
-                                                  options:copts error:&e];
-        if (!lib) { std::cerr << "Failed to compile sha256_scan.metal: "
-                              << (e ? [[e localizedDescription] UTF8String] : "unknown") << "\n"; return false; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"bip39_seed_kernel"];
-        if (!fn) { std::cerr << "bip39_seed_kernel not found\n"; return false; }
-        pso = [device newComputePipelineStateWithFunction:fn error:&e];
-        if (!pso) { std::cerr << "PBKDF2 pipeline error\n"; return false; }
-        queue = [device newCommandQueue];
-        spbuf = [device newBufferWithLength:sizeof(SeedParams) options:MTLResourceStorageModeShared];
-        return true;
-    }
-    void ensure(size_t n) {
-        if (n <= cap) return;
-        cap = n;
-        pwbuf = [device newBufferWithLength:cap * SEED_STRIDE options:MTLResourceStorageModeShared];
-        seedbuf = [device newBufferWithLength:cap * 64 options:MTLResourceStorageModeShared];
-    }
-    // Dispatch PBKDF2 for phrases[off .. off+n) asynchronously.
-    void begin(const std::vector<std::string> &phrases, size_t off, size_t n) {
-        ensure(n);
-        pending = n;
-        if (n == 0) return;
-        unsigned char *pw = (unsigned char *)[pwbuf contents];
-        for (size_t i = 0; i < n; ++i) {
-            const std::string &ph = phrases[off + i];
-            uint16_t len = (uint16_t)ph.size();
-            unsigned char *rec = pw + i * SEED_STRIDE;
-            rec[0] = (unsigned char)(len & 0xff);
-            rec[1] = (unsigned char)(len >> 8);
-            memcpy(rec + 2, ph.data(), len);
-        }
-        SeedParams sp; sp.stride = (uint32_t)SEED_STRIDE; sp.base = 0; sp.count = (uint32_t)n;
-        memcpy([spbuf contents], &sp, sizeof(sp));
-        cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:pwbuf offset:0 atIndex:0];
-        [enc setBuffer:spbuf offset:0 atIndex:1];
-        [enc setBuffer:seedbuf offset:0 atIndex:2];
-        NSUInteger ng = (n + SEED_TG - 1) / SEED_TG;
-        [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(SEED_TG, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-    }
-    // Wait for the dispatch and copy its `pending` seeds (64 bytes each) to out.
-    bool wait_copy(unsigned char *out) {
-        if (pending == 0) return true;
-        [cb waitUntilCompleted];
-        if ([cb status] == MTLCommandBufferStatusError) return false;
-        memcpy(out, [seedbuf contents], pending * 64);
-        return true;
-    }
-};
-
-// Batched secp256k1 address derivation for a chunk of `n` seeds along one path.
-// BIP32 CKD (HMAC-SHA512) and affine conversion run on the CPU in parallel; all
-// EC scalar multiplies (non-hardened parent pubkeys + final pubkey) are batched
-// onto the GPU. Fills out_addr[i] with each candidate's address ("" on failure).
-static bool gpu_secp_addresses(GpuSecp &gpu, const unsigned char *seeds, size_t n,
-                               const std::vector<PathStep> &path, ChainKind chain,
-                               AddrType addr_type, unsigned nthreads,
-                               std::vector<std::string> &out_addr) {
-    std::vector<unsigned char> priv(n * 32), cc(n * 32), jac(n * 96);
-    std::vector<uint8_t> okv(n, 1);
-    parallel_for(n, nthreads, [&](size_t a, size_t b) {
-        for (size_t i = a; i < b; ++i)
-            if (!bip32_master(seeds + i * 64, &priv[i * 32], &cc[i * 32])) okv[i] = 0;
-    });
-    for (const auto &step : path) {
-        if (step.hardened) {
-            parallel_for(n, nthreads, [&](size_t a, size_t b) {
-                for (size_t i = a; i < b; ++i) {
-                    if (!okv[i]) continue;
-                    unsigned char nk[32], nch[32];
-                    if (!bip32_ckd(&priv[i * 32], &cc[i * 32], step.index, true, nk, nch)) { okv[i] = 0; continue; }
-                    memcpy(&priv[i * 32], nk, 32); memcpy(&cc[i * 32], nch, 32);
-                }
-            });
-        } else {
-            if (!gpu.scalarmult(priv.data(), n, jac.data())) return false;
-            parallel_for(n, nthreads, [&](size_t a, size_t b) {
-                for (size_t i = a; i < b; ++i) {
-                    if (!okv[i]) continue;
-                    unsigned char X[32], Y[32];
-                    if (!jac_to_affine(&jac[i * 96], X, Y)) { okv[i] = 0; continue; }
-                    unsigned char cpub[33];
-                    cpub[0] = (unsigned char)(0x02 | (Y[31] & 1));
-                    memcpy(cpub + 1, X, 32);
-                    unsigned char nk[32], nch[32];
-                    if (!bip32_ckd_pub(&priv[i * 32], &cc[i * 32], step.index, cpub, nk, nch)) { okv[i] = 0; continue; }
-                    memcpy(&priv[i * 32], nk, 32); memcpy(&cc[i * 32], nch, 32);
-                }
-            });
-        }
-    }
-    if (!gpu.scalarmult(priv.data(), n, jac.data())) return false;
-    out_addr.assign(n, std::string());
-    parallel_for(n, nthreads, [&](size_t a, size_t b) {
-        for (size_t i = a; i < b; ++i) {
-            if (!okv[i]) continue;
-            unsigned char X[32], Y[32];
-            if (!jac_to_affine(&jac[i * 96], X, Y)) continue;
-            DerivedResult d;
-            if (secp_address_from_pub(chain, addr_type, X, Y, d)) out_addr[i] = d.address;
-        }
-    });
-    return true;
-}
-#else
-static bool run_secp_selftest(const std::string &exe, int n) {
+#if !BLOODHOUND_HAS_METAL
+bool run_secp_selftest(const std::string &exe, int n) {
     (void)exe; (void)n;
     std::cerr << "secp-selftest requires a Metal build (macOS).\n";
     return false;
