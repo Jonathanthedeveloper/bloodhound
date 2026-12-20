@@ -2300,25 +2300,7 @@ static bool derived_matches(const DerivedResult &d, const TargetInfo &t) {
 }
 
 #if BLOODHOUND_HAS_METAL
-// Compile the secp256k1 Metal module (shared library used by the self-test and
-// the GPU-secp derivation path). Returns nil and prints on failure.
-id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe) {
-    size_t slash = exe.find_last_of('/');
-    std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-    std::string path = dir + "/secp256k1.metal";
-    std::ifstream kf(path);
-    if (!kf) { std::cerr << "Cannot open " << path << "\n"; return nil; }
-    std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
-    NSError *err = nil;
-    MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
-    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()]
-                                              options:copts error:&err];
-    if (!lib) {
-        std::cerr << "Failed to compile secp256k1.metal: "
-                  << (err ? [[err localizedDescription] UTF8String] : "unknown") << "\n";
-    }
-    return lib;
-}
+#endif
 
 // Validate the GPU secp256k1 k*G implementation against OpenSSL over n random
 // scalars (plus k=1,2). Returns true on an exact match for all.
@@ -2347,7 +2329,7 @@ std::vector<unsigned char> build_comb_table() {
     return tbl;
 }
 
-#else
+#if !BLOODHOUND_HAS_METAL
 bool run_fe_selftest(const std::string &exe, int n) {
     (void)exe; (void)n;
     std::cerr << "fe-selftest requires a Metal build (macOS).\n";
@@ -2355,7 +2337,6 @@ bool run_fe_selftest(const std::string &exe, int n) {
 }
 #endif
 
-#if BLOODHOUND_HAS_METAL
 // Split [0,n) across `nthreads` and run body(begin,end) on each range.
 static void parallel_for(size_t n, unsigned nthreads,
                          const std::function<void(size_t, size_t)> &body) {
@@ -2370,6 +2351,7 @@ static void parallel_for(size_t n, unsigned nthreads,
     for (auto &t : ts) t.join();
 }
 
+#if BLOODHOUND_HAS_METAL
 // GPU batched secp256k1 k*G: a reusable Metal context that maps N private keys
 // (32 big-endian bytes each) to N Jacobian points (96 bytes each).
 struct GpuSecp {

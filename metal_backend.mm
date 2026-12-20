@@ -31,7 +31,23 @@
 #include <openssl/obj_mac.h>
 
 #if BLOODHOUND_HAS_METAL
-id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe);
+id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe) {
+    size_t slash = exe.find_last_of('/');
+    std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
+    std::string path = dir + "/secp256k1.metal";
+    std::ifstream kf(path);
+    if (!kf) { std::cerr << "Cannot open " << path << "\n"; return nil; }
+    std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+    NSError *err = nil;
+    MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
+    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()]
+                                              options:copts error:&err];
+    if (!lib) {
+        std::cerr << "Failed to compile secp256k1.metal: "
+                  << (err ? [[err localizedDescription] UTF8String] : "unknown") << "\n";
+    }
+    return lib;
+}
 
 // Validate GPU field arithmetic (a^2 mod p, 3a mod p) against OpenSSL BN.
 bool run_fe_selftest(const std::string &exe, int n) {
