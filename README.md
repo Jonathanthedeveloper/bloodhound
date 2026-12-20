@@ -41,18 +41,20 @@ share the `0x...` address and derivation path.
 ## Wordlists
 
 By default the tool loads `english.txt` from the directory containing the
-executable. Pass `--wordlist PATH` to use any other 2048-word BIP-39 wordlist
-for every mode (scan, target, generate, derive/check, anagram). The official
-wordlists from [bitcoin/bips](https://github.com/bitcoin/bips/tree/master/bip-0039)
-(`english`, `spanish`, `french`, `italian`, `portuguese`, `czech`, `japanese`,
-`korean`, `chinese_simplified`, `chinese_traditional`) all have 2048 words.
-Word lookups accept a word in either Unicode normalization (the official
-wordlists are distributed in NFD; the tool indexes both forms).
+executable. Pass `--wordlist NAME` to use one of the other bundled wordlists
+(e.g. `spanish`, `french`, `italian`, `portuguese`, `czech`, `japanese`,
+`korean`, `chinese_simplified`, `chinese_traditional`) or `--wordlist PATH`
+to use any other 2048-word BIP-39 wordlist file (e.g. from
+[bitcoin/bips](https://github.com/bitcoin/bips/tree/master/bip-0039)).
+The wordlists are bundled next to the executable, so a bare name resolves
+wherever the tool is invoked from. Word lookups accept a word in either
+Unicode normalization (the official wordlists are distributed in NFD; the
+tool indexes both forms).
 
 ```sh
-./bloodhound check --phrase "abandon ... about"                      # default (english)
-./bloodhound check --phrase "ábaco ..." --wordlist spanish.txt    # any wordlist
-./bloodhound generate --words 12 --wordlist spanish.txt --count 5
+./bloodhound check --phrase "abandon ... about"        # default (english)
+./bloodhound check --phrase "ábaco ..." --wordlist spanish
+./bloodhound generate --words 12 --wordlist spanish --count 5
 ```
 
 ## How templates and counters work

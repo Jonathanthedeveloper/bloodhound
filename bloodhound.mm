@@ -143,6 +143,20 @@ static bool load_wordlist(const char *argv0, const std::string &path) {
         size_t slash = exe.find_last_of('/');
         std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
         p = dir + "/english.txt";
+    } else if (p.find('/') == std::string::npos) {
+        // Bare name (e.g. "spanish"): look next to the executable.
+        std::string exe = argv0 ? argv0 : ".";
+        size_t slash = exe.find_last_of('/');
+        std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
+        std::string cand = dir + "/" + p;
+        std::ifstream f(cand);
+        if (f) {
+            p = cand;
+        } else {
+            std::string cand2 = dir + "/" + p + ".txt";
+            std::ifstream f2(cand2);
+            if (f2) p = cand2;
+        }
     }
     std::ifstream f(p);
     if (!f) {
@@ -1568,8 +1582,10 @@ static void usage(const char *argv0) {
         << "  --cpu-pbkdf2       target mode: force the pure-CPU derivation path\n"
         << "                     (secp256k1 chains default to GPU EC + CPU PBKDF2)\n"
         << "  --wordlist PATH    use PATH instead of <exe-dir>/english.txt\n"
-        << "                     (any 2048-word BIP-39 wordlist, e.g. spanish/french/...\n"
-        << "                     from https://github.com/bitcoin/bips under bip-0039/)\n"
+        << "                     (bare language names also work, e.g. --wordlist spanish;\n"
+        << "                     the wordlists are bundled next to the executable) or any\n"
+        << "                     2048-word BIP-39 wordlist file) from\n"
+        << "                     https://github.com/bitcoin/bips under bip-0039/\n"
         << "  --gpu-secp         deprecated no-op: the GPU secp path is now default\n"
         << "  --quiet            suppress progress lines\n"
         << "  --info             print the template's candidate count and exit\n";
