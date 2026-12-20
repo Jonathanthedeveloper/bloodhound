@@ -19,6 +19,8 @@ endif()
 
 set(BLOODHOUND_SRC
   src/bloodhound.mm
+  src/bip32.cpp
+  src/checkpoint.cpp
   src/cpu_backend.cpp
   src/opencl_backend.cpp
   src/vulkan_backend.cpp
@@ -168,9 +170,17 @@ add_custom_command(TARGET bloodhound POST_BUILD
 
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(bloodhound_unit_tests tests/unit_test.cpp)
-  target_include_directories(bloodhound_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(bloodhound_unit_tests PRIVATE OpenSSL::Crypto Threads::Threads)
+  add_executable(bloodhound_unit_tests
+    tests/unit_test.cpp
+    src/bip32.cpp
+    src/checkpoint.cpp
+  )
+  target_include_directories(bloodhound_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src ${SODIUM_INCLUDE_DIRS})
+  target_compile_definitions(bloodhound_unit_tests PRIVATE
+    BLOODHOUND_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(bloodhound_unit_tests PRIVATE
+    OpenSSL::Crypto ${SODIUM_LIBRARIES} Threads::Threads)
   add_test(NAME unit_tests COMMAND bloodhound_unit_tests)
   add_test(
     NAME cli_test

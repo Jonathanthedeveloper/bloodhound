@@ -1,5 +1,6 @@
 #pragma once
 #include "backend.h"
+#include "bip39.h"
 #include "core_types.h"
 #include "util.h"
 #include <string>
@@ -56,6 +57,8 @@ struct GpuSecp {
     }
     void ensure(size_t n) {
         if (n <= cap) return;
+        if (sbuf) secure_wipe([sbuf contents], cap * 32);
+        if (obuf) secure_wipe([obuf contents], cap * 96);
         cap = n;
         sbuf = [device newBufferWithLength:cap * 32 options:MTLResourceStorageModeShared];
         obuf = [device newBufferWithLength:cap * 96 options:MTLResourceStorageModeShared];
@@ -77,9 +80,11 @@ struct GpuSecp {
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if ([cb status] == MTLCommandBufferStatusError) return false;
-        memcpy(jac_out, [obuf contents], n * 96);
-        return true;
+        bool ok = ([cb status] != MTLCommandBufferStatusError);
+        if (ok) memcpy(jac_out, [obuf contents], n * 96);
+        secure_wipe([sbuf contents], n * 32);
+        secure_wipe([obuf contents], n * 96);
+        return ok;
     }
 };
 
@@ -120,26 +125,38 @@ struct GpuPbkdf2 {
     }
     void ensure(size_t n) {
         if (n <= cap) return;
+        if (pwbuf) secure_wipe([pwbuf contents], cap * SEED_STRIDE);
+        if (seedbuf) secure_wipe([seedbuf contents], cap * 64);
         cap = n;
         pwbuf = [device newBufferWithLength:cap * SEED_STRIDE options:MTLResourceStorageModeShared];
         seedbuf = [device newBufferWithLength:cap * 64 options:MTLResourceStorageModeShared];
     }
     // Dispatch PBKDF2 for phrases[off .. off+n) asynchronously.
-    void begin(const std::vector<std::string> &phrases, size_t off, size_t n) {
+    bool begin(const std::vector<std::string> &phrases, size_t off, size_t n,
+               const std::string &passphrase_nfkd) {
         ensure(n);
         pending = n;
-        if (n == 0) return;
+        if (n == 0) return true;
+        SeedParams sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.stride = (uint32_t)SEED_STRIDE;
+        sp.base = 0;
+        sp.count = (uint32_t)n;
+        if (!seed_params_set_salt(sp, passphrase_nfkd)) {
+            secure_wipe(&sp, sizeof(sp));
+            return false;
+        }
         unsigned char *pw = (unsigned char *)[pwbuf contents];
         for (size_t i = 0; i < n; ++i) {
             const std::string &ph = phrases[off + i];
-            uint16_t len = (uint16_t)ph.size();
+            uint16_t len = (uint16_t)std::min<size_t>(ph.size(), SEED_STRIDE - 2);
             unsigned char *rec = pw + i * SEED_STRIDE;
             rec[0] = (unsigned char)(len & 0xff);
             rec[1] = (unsigned char)(len >> 8);
             memcpy(rec + 2, ph.data(), len);
         }
-        SeedParams sp; sp.stride = (uint32_t)SEED_STRIDE; sp.base = 0; sp.count = (uint32_t)n;
         memcpy([spbuf contents], &sp, sizeof(sp));
+        secure_wipe(&sp, sizeof(sp));
         cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
@@ -150,14 +167,19 @@ struct GpuPbkdf2 {
         [enc dispatchThreadgroups:MTLSizeMake(ng, 1, 1) threadsPerThreadgroup:MTLSizeMake(SEED_TG, 1, 1)];
         [enc endEncoding];
         [cb commit];
+        return true;
     }
     // Wait for the dispatch and copy its `pending` seeds (64 bytes each) to out.
     bool wait_copy(unsigned char *out) {
         if (pending == 0) return true;
         [cb waitUntilCompleted];
-        if ([cb status] == MTLCommandBufferStatusError) return false;
-        memcpy(out, [seedbuf contents], pending * 64);
-        return true;
+        bool ok = ([cb status] != MTLCommandBufferStatusError);
+        if (ok) memcpy(out, [seedbuf contents], pending * 64);
+        if (pwbuf) secure_wipe([pwbuf contents], cap * SEED_STRIDE);
+        if (seedbuf) secure_wipe([seedbuf contents], cap * 64);
+        if (spbuf) secure_wipe([spbuf contents], sizeof(SeedParams));
+        pending = 0;
+        return ok;
     }
 };
 

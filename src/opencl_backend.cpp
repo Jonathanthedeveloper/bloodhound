@@ -1,4 +1,5 @@
 #include "opencl_backend.h"
+#include "bip39.h"
 #include "util.h"
 
 #ifndef BLOODHOUND_USE_OPENCL
@@ -189,9 +190,12 @@ public:
 
     bool pbkdf2_batch(const std::vector<std::string>& phrases,
                       size_t off, size_t n,
+                      const std::string& passphrase_nfkd,
                       unsigned char* out_seeds) override {
         if (!seed_kernel_ || !queue_ || n == 0) return n == 0;
         if (n > seed_cap_) {
+            wipe_buffer(pw_buf_, seed_cap_ * SEED_STRIDE);
+            wipe_buffer(seed_buf_, seed_cap_ * 64);
             if (pw_buf_) clReleaseMemObject(pw_buf_);
             if (seed_buf_) clReleaseMemObject(seed_buf_);
             cl_int err = CL_SUCCESS;
@@ -211,32 +215,51 @@ public:
             memcpy(rec + 2, ph.data(), len);
         }
         SeedParams sp;
+        memset(&sp, 0, sizeof(sp));
         sp.stride = (uint32_t)SEED_STRIDE;
         sp.base = 0;
         sp.count = (uint32_t)n;
+        if (!seed_params_set_salt(sp, passphrase_nfkd)) {
+            secure_wipe(pw.data(), pw.size());
+            secure_wipe(&sp, sizeof(sp));
+            return false;
+        }
 
-        if (clEnqueueWriteBuffer(queue_, pw_buf_, CL_FALSE, 0, pw.size(), pw.data(), 0, nullptr, nullptr) != CL_SUCCESS)
+        cl_int werr = clEnqueueWriteBuffer(queue_, pw_buf_, CL_TRUE, 0, pw.size(), pw.data(), 0, nullptr, nullptr);
+        secure_wipe(pw.data(), pw.size());
+        if (werr != CL_SUCCESS) {
+            secure_wipe(&sp, sizeof(sp));
             return false;
-        if (clEnqueueWriteBuffer(queue_, sp_buf_, CL_FALSE, 0, sizeof(sp), &sp, 0, nullptr, nullptr) != CL_SUCCESS)
+        }
+        werr = clEnqueueWriteBuffer(queue_, sp_buf_, CL_TRUE, 0, sizeof(sp), &sp, 0, nullptr, nullptr);
+        secure_wipe(&sp, sizeof(sp));
+        if (werr != CL_SUCCESS) {
+            wipe_buffer(pw_buf_, seed_cap_ * SEED_STRIDE);
             return false;
+        }
 
         cl_int err = CL_SUCCESS;
         err |= clSetKernelArg(seed_kernel_, 0, sizeof(cl_mem), &pw_buf_);
         err |= clSetKernelArg(seed_kernel_, 1, sizeof(cl_mem), &sp_buf_);
         err |= clSetKernelArg(seed_kernel_, 2, sizeof(cl_mem), &seed_buf_);
-        if (err != CL_SUCCESS) return false;
-
-        size_t lsize = 64;
-        size_t max_wg = 64;
-        clGetKernelWorkGroupInfo(seed_kernel_, device_, CL_KERNEL_WORK_GROUP_SIZE,
-                                 sizeof(max_wg), &max_wg, nullptr);
-        lsize = std::min<size_t>(lsize, std::max<size_t>(1, max_wg));
-        size_t gsize = ((n + lsize - 1) / lsize) * lsize;
-        err = clEnqueueNDRangeKernel(queue_, seed_kernel_, 1, nullptr, &gsize, &lsize, 0, nullptr, nullptr);
-        if (err != CL_SUCCESS) return false;
-
-        err = clEnqueueReadBuffer(queue_, seed_buf_, CL_TRUE, 0, n * 64, out_seeds, 0, nullptr, nullptr);
-        return err == CL_SUCCESS;
+        bool ok = false;
+        if (err == CL_SUCCESS) {
+            size_t lsize = 64;
+            size_t max_wg = 64;
+            clGetKernelWorkGroupInfo(seed_kernel_, device_, CL_KERNEL_WORK_GROUP_SIZE,
+                                     sizeof(max_wg), &max_wg, nullptr);
+            lsize = std::min<size_t>(lsize, std::max<size_t>(1, max_wg));
+            size_t gsize = ((n + lsize - 1) / lsize) * lsize;
+            err = clEnqueueNDRangeKernel(queue_, seed_kernel_, 1, nullptr, &gsize, &lsize, 0, nullptr, nullptr);
+            if (err == CL_SUCCESS) {
+                err = clEnqueueReadBuffer(queue_, seed_buf_, CL_TRUE, 0, n * 64, out_seeds, 0, nullptr, nullptr);
+                ok = (err == CL_SUCCESS);
+            }
+        }
+        wipe_buffer(pw_buf_, seed_cap_ * SEED_STRIDE);
+        wipe_buffer(sp_buf_, sizeof(SeedParams));
+        wipe_buffer(seed_buf_, seed_cap_ * 64);
+        return ok;
     }
 
     bool secp_scalarmult(const unsigned char* privs,
@@ -246,6 +269,8 @@ public:
         if (!ctx_ || !queue_) return false;
         if (!secp_kernel_ && !ensure_secp()) return false;
         if (n > secp_cap_) {
+            wipe_buffer(secp_in_buf_, secp_cap_ * 32);
+            wipe_buffer(secp_out_buf_, secp_cap_ * 96);
             if (secp_in_buf_) { clReleaseMemObject(secp_in_buf_); secp_in_buf_ = nullptr; }
             if (secp_out_buf_) { clReleaseMemObject(secp_out_buf_); secp_out_buf_ = nullptr; }
             cl_int err = CL_SUCCESS;
@@ -255,7 +280,7 @@ public:
             secp_out_buf_ = clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, secp_cap_ * 96, nullptr, &err);
             if (!secp_out_buf_ || err != CL_SUCCESS) return false;
         }
-        cl_int err = clEnqueueWriteBuffer(queue_, secp_in_buf_, CL_FALSE, 0,
+        cl_int err = clEnqueueWriteBuffer(queue_, secp_in_buf_, CL_TRUE, 0,
                                           n * 32, privs, 0, nullptr, nullptr);
         if (err != CL_SUCCESS) return false;
         uint32_t cnt = (uint32_t)n;
@@ -264,19 +289,24 @@ public:
         err |= clSetKernelArg(secp_kernel_, 1, sizeof(cl_mem), &secp_out_buf_);
         err |= clSetKernelArg(secp_kernel_, 2, sizeof(uint32_t), &cnt);
         err |= clSetKernelArg(secp_kernel_, 3, sizeof(cl_mem), &secp_table_buf_);
-        if (err != CL_SUCCESS) return false;
-
-        size_t max_wg = 64;
-        clGetKernelWorkGroupInfo(secp_kernel_, device_, CL_KERNEL_WORK_GROUP_SIZE,
-                                 sizeof(max_wg), &max_wg, nullptr);
-        size_t lsize = std::min<size_t>(64, std::max<size_t>(1, max_wg));
-        size_t gsize = ((n + lsize - 1) / lsize) * lsize;
-        err = clEnqueueNDRangeKernel(queue_, secp_kernel_, 1, nullptr, &gsize, &lsize,
-                                     0, nullptr, nullptr);
-        if (err != CL_SUCCESS) return false;
-        err = clEnqueueReadBuffer(queue_, secp_out_buf_, CL_TRUE, 0,
-                                  n * 96, jac_out, 0, nullptr, nullptr);
-        return err == CL_SUCCESS;
+        bool ok = false;
+        if (err == CL_SUCCESS) {
+            size_t max_wg = 64;
+            clGetKernelWorkGroupInfo(secp_kernel_, device_, CL_KERNEL_WORK_GROUP_SIZE,
+                                     sizeof(max_wg), &max_wg, nullptr);
+            size_t lsize = std::min<size_t>(64, std::max<size_t>(1, max_wg));
+            size_t gsize = ((n + lsize - 1) / lsize) * lsize;
+            err = clEnqueueNDRangeKernel(queue_, secp_kernel_, 1, nullptr, &gsize, &lsize,
+                                         0, nullptr, nullptr);
+            if (err == CL_SUCCESS) {
+                err = clEnqueueReadBuffer(queue_, secp_out_buf_, CL_TRUE, 0,
+                                          n * 96, jac_out, 0, nullptr, nullptr);
+                ok = (err == CL_SUCCESS);
+            }
+        }
+        wipe_buffer(secp_in_buf_, secp_cap_ * 32);
+        wipe_buffer(secp_out_buf_, secp_cap_ * 96);
+        return ok;
     }
 
     std::string device_name() const override {
@@ -284,6 +314,13 @@ public:
     }
 
 private:
+    void wipe_buffer(cl_mem buf, size_t bytes) {
+        if (!queue_ || !buf || !bytes) return;
+        unsigned char zero = 0;
+        if (clEnqueueFillBuffer(queue_, buf, &zero, 1, 0, bytes, 0, nullptr, nullptr) == CL_SUCCESS)
+            clFinish(queue_);
+    }
+
     bool ensure_secp() {
         if (secp_kernel_) return true;
         if (!ctx_ || !queue_ || !device_) return false;

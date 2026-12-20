@@ -50,10 +50,16 @@ struct DerivedResult {
     size_t pub_len = 0;
 };
 
+// Max salt bytes that fit in one extra SHA-512 block alongside PBKDF2's
+// INT(1), 0x80 padding byte and 64-bit length: 128 - 4 - 1 - 8 = 115.
+static const size_t BIP39_GPU_MAX_SALT_BYTES = 115;
+
 struct SeedParams {
     uint32_t stride;
     uint32_t base;
     uint32_t count;
+    uint32_t salt_len;                          // bytes in salt ("mnemonic" + passphrase)
+    uint8_t salt[BIP39_GPU_MAX_SALT_BYTES + 1]; // fixed size matches GPU kernels
 };
 
 struct FieldMap {

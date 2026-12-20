@@ -208,12 +208,13 @@ public:
 
     bool pbkdf2_batch(const std::vector<std::string>& phrases,
                       size_t off, size_t n,
+                      const std::string& passphrase_nfkd,
                       unsigned char* out_seeds) override {
         if (n == 0) return true;
         @autoreleasepool {
             if (!gpu_pbk_.pso && !gpu_pbk_.init(exe_.empty() ? "bloodhound" : exe_))
                 return false;
-            gpu_pbk_.begin(phrases, off, n);
+            if (!gpu_pbk_.begin(phrases, off, n, passphrase_nfkd)) return false;
             return gpu_pbk_.wait_copy(out_seeds);
         }
     }

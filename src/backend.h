@@ -54,11 +54,14 @@ public:
     }
 
     // Optional GPU PBKDF2-HMAC-SHA512 batch derivation for BIP-39 seeds.
-    // Returns false if unsupported or on failure (caller can fall back to CPU).
+    // `passphrase_nfkd` must already be NFKD normalized. Returns false if
+    // unsupported, if the passphrase is too long for the GPU salt block, or
+    // on failure (caller falls back to CPU).
     virtual bool pbkdf2_batch(const std::vector<std::string>& phrases,
                               size_t off, size_t n,
+                              const std::string& passphrase_nfkd,
                               unsigned char* out_seeds) {
-        (void)phrases; (void)off; (void)n; (void)out_seeds;
+        (void)phrases; (void)off; (void)n; (void)passphrase_nfkd; (void)out_seeds;
         return false;
     }
 

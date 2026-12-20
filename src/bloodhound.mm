@@ -59,6 +59,12 @@
 #include "backend.h"
 #include "metal_backend.h"
 #include "secp_gpu.h"
+#include "nfkd.h"
+#include "security.h"
+#include "bip39.h"
+#include "bip32.h"
+#include "term_input.h"
+#include "checkpoint.h"
 
 
 
@@ -118,12 +124,14 @@ static bool load_wordlist(const char *argv0, const std::string &path) {
     }
     std::string w;
     while (f >> w) {
-        std::string n = to_nfc(w);
+        // BIP-39 canonical form is Unicode NFKD. Official wordlists are
+        // distributed in NFD, and users may type NFC or compatibility forms.
+        std::string n = to_nfkd(w);
         if (g_index.find(n) == g_index.end()) {
             g_index[n] = (int)g_words.size();
             g_words.push_back(n);
         }
-        g_index[w] = g_index[n];  // also index the raw (NFD) form
+        g_index[w] = g_index[n];
     }
     if (g_words.size() != 2048) {
         std::cerr << "Wordlist has " << g_words.size() << " words, expected 2048\n";
@@ -134,29 +142,27 @@ static bool load_wordlist(const char *argv0, const std::string &path) {
 
 #include "core_types.h"
 
-static std::vector<PathStep> parse_path_steps(const std::string &p) {
-    std::vector<PathStep> out;
-    size_t i = 0;
-    while (i < p.size()) {
-        size_t j = p.find('/', i);
-        if (j == std::string::npos) j = p.size();
-        std::string seg = p.substr(i, j - i);
-        i = j + 1;
-        if (seg.empty() || seg == "m") continue;
-        bool hardened = false;
-        if (!seg.empty() && (seg.back() == '\'' || seg.back() == 'h' || seg.back() == 'H')) {
-            hardened = true;
-            seg.pop_back();
+// Normalize a BIP-39 mnemonic to NFKD and map each word through the loaded
+// wordlist. On failure `bad` is set to the first unknown word.
+static bool phrase_to_indices(const std::string &phrase, std::vector<int> &idx,
+                              std::string &bad) {
+    idx.clear();
+    std::string norm = to_nfkd(phrase);
+    std::istringstream iss(norm);
+    std::string w;
+    bool ok = true;
+    while (iss >> w) {
+        auto it = g_index.find(w);
+        if (it == g_index.end()) {
+            bad = w;
+            ok = false;
+            break;
         }
-        char *end = nullptr;
-        unsigned long v = strtoul(seg.c_str(), &end, 10);
-        if (seg.empty() || !end || *end != '\0' || v >= 0x80000000ul) {
-            std::cerr << "Bad derivation path segment: " << seg << "\n";
-            std::exit(2);
-        }
-        out.push_back({(uint32_t)v, hardened});
+        idx.push_back(it->second);
     }
-    return out;
+    secure_wipe_string(w);
+    secure_wipe_string(norm);
+    return ok;
 }
 
 static bool path_all_hardened(const std::vector<PathStep> &path) {
@@ -195,47 +201,19 @@ static bool blake2b_256(const unsigned char *data, size_t len, unsigned char out
     return crypto_generichash(out, 32, data, len, nullptr, 0) == 0;
 }
 
-static bool mnemonic_to_seed(const std::string &phrase, unsigned char seed[64]) {
-    return PKCS5_PBKDF2_HMAC(phrase.data(), (int)phrase.size(),
-                             (const unsigned char *)"mnemonic", 8, 2048,
-                             EVP_sha512(), 64, seed) == 1;
-}
-
-// SLIP-0010 Ed25519 (Solana). All path steps must be hardened.
-static bool slip10_ed25519(const unsigned char seed[64],
-                           const std::vector<PathStep> &path,
-                           unsigned char key_out[32]) {
-    unsigned char I[64];
-    if (!HMAC(EVP_sha512(), "ed25519 seed", 12, seed, 64, I, nullptr)) return false;
-    unsigned char key[32], chain[32];
-    memcpy(key, I, 32);
-    memcpy(chain, I + 32, 32);
-    for (const auto &step : path) {
-        if (!step.hardened) return false;
-        uint32_t child = step.index | 0x80000000u;
-        unsigned char data[37];
-        data[0] = 0;
-        memcpy(data + 1, key, 32);
-        data[33] = (unsigned char)(child >> 24);
-        data[34] = (unsigned char)(child >> 16);
-        data[35] = (unsigned char)(child >> 8);
-        data[36] = (unsigned char)child;
-        if (!HMAC(EVP_sha512(), chain, 32, data, 37, I, nullptr)) return false;
-        memcpy(key, I, 32);
-        memcpy(chain, I + 32, 32);
-    }
-    memcpy(key_out, key, 32);
-    return true;
-}
-
 static bool derive_solana_seed(const unsigned char seed[64],
                                const std::vector<PathStep> &path,
                                unsigned char priv[32], unsigned char pub[32]) {
     unsigned char key[32];
     if (!slip10_ed25519(seed, path, key)) return false;
     unsigned char sk[64];
-    if (crypto_sign_seed_keypair(pub, sk, key) != 0) return false;
+    if (crypto_sign_seed_keypair(pub, sk, key) != 0) {
+        secure_wipe(key, sizeof(key));
+        return false;
+    }
     memcpy(priv, key, 32);
+    secure_wipe(sk, sizeof(sk));
+    secure_wipe(key, sizeof(key));
     return true;
 }
 
@@ -264,58 +242,6 @@ bool secp_pubkey(const unsigned char priv[32], unsigned char *out,
     }
     if (pt) EC_POINT_free(pt);
     if (k) BN_free(k);
-    if (ctx) BN_CTX_free(ctx);
-    return ok;
-}
-
-bool bip32_master(const unsigned char seed[64], unsigned char key[32],
-                         unsigned char chain[32]) {
-    unsigned char I[64];
-    if (!HMAC(EVP_sha512(), "Bitcoin seed", 12, seed, 64, I, nullptr)) return false;
-    memcpy(key, I, 32);
-    memcpy(chain, I + 32, 32);
-    return true;
-}
-
-bool bip32_ckd(const unsigned char parent_key[32], const unsigned char parent_chain[32],
-                      uint32_t index, bool hardened, unsigned char out_key[32],
-                      unsigned char out_chain[32]) {
-    uint32_t idx = hardened ? (index | 0x80000000u) : index;
-    unsigned char data[37];
-    if (hardened) {
-        data[0] = 0;
-        memcpy(data + 1, parent_key, 32);
-    } else {
-        size_t plen = 0;
-        if (!secp_pubkey(parent_key, data, 33, plen, true) || plen != 33) return false;
-    }
-    data[33] = (unsigned char)(idx >> 24);
-    data[34] = (unsigned char)(idx >> 16);
-    data[35] = (unsigned char)(idx >> 8);
-    data[36] = (unsigned char)idx;
-
-    unsigned char I[64];
-    if (!HMAC(EVP_sha512(), parent_chain, 32, data, 37, I, nullptr)) return false;
-
-    EC_GROUP *group = secp_group();
-    if (!group) return false;
-    BN_CTX *ctx = BN_CTX_new();
-    BIGNUM *order = BN_new();
-    BIGNUM *il = BN_bin2bn(I, 32, nullptr);
-    BIGNUM *k = BN_bin2bn(parent_key, 32, nullptr);
-    bool ok = false;
-    if (ctx && order && il && k && EC_GROUP_get_order(group, order, ctx) == 1 &&
-        !BN_is_zero(il) && BN_cmp(il, order) < 0) {
-        if (BN_mod_add(k, k, il, order, ctx) == 1 && !BN_is_zero(k)) {
-            if (BN_bn2binpad(k, out_key, 32) == 32) {
-                memcpy(out_chain, I + 32, 32);
-                ok = true;
-            }
-        }
-    }
-    if (k) BN_free(k);
-    if (il) BN_free(il);
-    if (order) BN_free(order);
     if (ctx) BN_CTX_free(ctx);
     return ok;
 }
@@ -399,42 +325,6 @@ static bool xpub_canonical(const std::string &ext, std::string &canonical) {
     if (key[0] != 0x02 && key[0] != 0x03) return false; // must be a public key
     canonical = hex32(key, 33) + ":" + hex32(chain, 32);
     return true;
-}
-
-// Non-hardened BIP32 child derivation using a precomputed parent compressed
-// public key (so the EC point multiply can be batched elsewhere, e.g. on GPU).
-bool bip32_ckd_pub(const unsigned char parent_key[32], const unsigned char parent_chain[32],
-                          uint32_t index, const unsigned char parent_cpub[33],
-                          unsigned char out_key[32], unsigned char out_chain[32]) {
-    unsigned char data[37];
-    memcpy(data, parent_cpub, 33);
-    data[33] = (unsigned char)(index >> 24);
-    data[34] = (unsigned char)(index >> 16);
-    data[35] = (unsigned char)(index >> 8);
-    data[36] = (unsigned char)index;
-    unsigned char I[64];
-    if (!HMAC(EVP_sha512(), parent_chain, 32, data, 37, I, nullptr)) return false;
-    EC_GROUP *group = secp_group();
-    if (!group) return false;
-    BN_CTX *ctx = BN_CTX_new();
-    BIGNUM *order = BN_new();
-    BIGNUM *il = BN_bin2bn(I, 32, nullptr);
-    BIGNUM *k = BN_bin2bn(parent_key, 32, nullptr);
-    bool ok = false;
-    if (ctx && order && il && k && EC_GROUP_get_order(group, order, ctx) == 1 &&
-        !BN_is_zero(il) && BN_cmp(il, order) < 0) {
-        if (BN_mod_add(k, k, il, order, ctx) == 1 && !BN_is_zero(k)) {
-            if (BN_bn2binpad(k, out_key, 32) == 32) {
-                memcpy(out_chain, I + 32, 32);
-                ok = true;
-            }
-        }
-    }
-    if (k) BN_free(k);
-    if (il) BN_free(il);
-    if (order) BN_free(order);
-    if (ctx) BN_CTX_free(ctx);
-    return ok;
 }
 
 // Convert a GPU Jacobian point (X,Y,Z, 32 big-endian bytes each) to affine
@@ -849,7 +739,7 @@ static void phrase_into(uint64_t ctr, const SolverConfig &cfg, std::string &out)
 }
 
 static void print_found(const std::string &phrase, ChainKind chain, AddrType addr_type,
-                        const std::string &path, const DerivedResult &d) {
+                        const std::string &path, const DerivedResult &d, bool quiet = false) {
     std::cout << "\n*** MATCH ***\n";
     std::cout << "chain:  " << chain_name(chain);
     if (chain == CHAIN_BITCOIN || chain == CHAIN_LITECOIN || chain == CHAIN_BITCOIN_CASH) {
@@ -879,12 +769,18 @@ static void print_found(const std::string &phrase, ChainKind chain, AddrType add
     }
     std::cout << "privhex: " << hex32(d.priv, 32) << "\n";
     std::cout << std::flush;
+    if (!quiet)
+        std::cerr << "warning: output contains private keys and recovery material\n";
 }
 
 struct Options {
     std::string mode;
     std::string target;
     std::string phrase;
+    std::string passphrase;
+    bool ask_passphrase = false;
+    bool interactive = false;
+    std::string checkpoint;
     std::string tmpl;
     std::string chain;
     std::string address_type;
@@ -918,9 +814,19 @@ static void usage(const char *argv0) {
         << "  " << argv0 << " scan   --template STR [--limit N] [--count N] [--seconds S] [--batch N]\n"
         << "  " << argv0 << " anagram  --target <ADDRESS> --bag \"<words>\" [--template STR] [--chain NAME]\n"
         << "  " << argv0 << " generate --words 12|24 [--count N] [--limit N] [--start N] [--forever]\n"
-        << "  " << argv0 << " derive --phrase \"12 or 24 words\" [--chain NAME] --path PATH\n"
-        << "  " << argv0 << " check  --phrase \"12 or 24 words\"\n\n"
+        << "  " << argv0 << " derive --phrase \"12 or 24 words\" [--passphrase STR] [--chain NAME] --path PATH\n"
+        << "  " << argv0 << " derive --interactive [--passphrase] [--chain NAME] --path PATH\n"
+        << "  " << argv0 << " check  --phrase \"12 or 24 words\" [--passphrase STR]\n\n"
         << "Options:\n"
+        << "  --phrase STR       BIP-39 mnemonic (12 or 24 words; Unicode NFKD normalized)\n"
+        << "  --interactive      prompt for the mnemonic without terminal echo (derive/check)\n"
+        << "  --passphrase STR   optional BIP-39 passphrase (NFKD normalized; empty by default).\n"
+        << "                     Wrong passphrases are valid and produce a different wallet.\n"
+        << "  --ask-passphrase   prompt for the passphrase without terminal echo (also bare\n"
+        << "                     --passphrase with no value)\n"
+        << "  --checkpoint PATH  save/resume scan/target progress. The file stores public\n"
+        << "                     configuration metadata plus a SHA-256 configuration hash;\n"
+        << "                     it never stores phrases, passphrases, or keys.\n"
         << "  --template STR     12- or 24-word template (required for scan/target). Each token:\n"
         << "                       word         a fixed BIP-39 word\n"
         << "                       ? / _ / *    a blank over all 2048 words\n"
@@ -956,7 +862,10 @@ static void usage(const char *argv0) {
         << "                     2048-word BIP-39 wordlist file) from\n"
         << "                     https://github.com/bitcoin/bips under bip-0039/\n"
         << "  --quiet            suppress progress lines\n"
-        << "  --info             print the template's candidate count and exit\n";
+        << "  --info             print the template's candidate count and exit\n"
+        << "\nSecurity: command-line --phrase/--passphrase values can appear in shell\n"
+        << "history and process listings; prefer --interactive and --ask-passphrase.\n"
+        << "Output from derive/target contains recovery phrases and private keys.\n";
 }
 
 // Classify one template token. Returns:
@@ -1014,7 +923,8 @@ static int classify_token(const std::string &t, std::vector<uint16_t> &list,
         while (p < t.size() && t[p] == '~') { ++p; }
         cap = (int)p;                       // number of leading '~'
         if (cap > 3) cap = 3;
-        std::string base = t.substr(p);
+        std::string base = to_nfkd(t.substr(p));
+        ScopedSecureString base_guard(&base);
         if (base.empty()) { msg = "fuzzy mask needs a word after '~': " + t; return -1; }
         std::set<uint16_t> seen;
         for (size_t i = 0; i < g_words.size(); ++i)
@@ -1038,7 +948,9 @@ static int classify_token(const std::string &t, std::vector<uint16_t> &list,
         if (parts.empty()) { msg = "empty candidate list " + t; return -1; }
         std::set<uint16_t> seen;
         for (auto &w : parts) {
-            auto it = g_index.find(w);
+            std::string nw = to_nfkd(w);
+            auto it = g_index.find(nw);
+            secure_wipe_string(nw);
             if (it == g_index.end()) { msg = "not a BIP-39 word in list: " + w; return -1; }
             seen.insert((uint16_t)it->second);
         }
@@ -1071,9 +983,15 @@ static int classify_token(const std::string &t, std::vector<uint16_t> &list,
         } catch (const std::exception &) { msg = "invalid pattern: " + t; return -1; }
     }
 
-    auto it = g_index.find(t);
-    if (it == g_index.end()) { msg = "not a BIP-39 word in list: " + t; return -1; }
+    std::string nt = to_nfkd(t);
+    auto it = g_index.find(nt);
+    if (it == g_index.end()) {
+        msg = "not a BIP-39 word in list: " + t;
+        secure_wipe_string(nt);
+        return -1;
+    }
     widx = it->second;
+    secure_wipe_string(nt);
     return 2;
 }
 
@@ -1086,10 +1004,14 @@ static bool parse_template_config(const Options &opt, SolverConfig &cfg, bool &a
     std::vector<uint16_t> blank_cands[24]; // per position; empty == unconstrained
     bool blank_constrained[24] = {false};
     {
-        std::istringstream iss(opt.tmpl);
+        std::string tmpl_norm = to_nfkd(opt.tmpl);
+        std::istringstream iss(tmpl_norm);
         std::vector<std::string> toks;
+        ScopedSecureStrings toks_guard(&toks);
         std::string tok;
         while (iss >> tok) toks.push_back(tok);
+        secure_wipe_string(tok);
+        secure_wipe_string(tmpl_norm);
         if (toks.size() != 12 && toks.size() != 24) {
             std::cerr << "--template needs 12 or 24 tokens, got " << toks.size() << "\n";
             return false;
@@ -1726,6 +1648,20 @@ int main(int argc, char **argv) {
             };
             if (a == "--target") opt.target = need("--target");
             else if (a == "--phrase") opt.phrase = need("--phrase");
+            else if (a == "--interactive") opt.interactive = true;
+            else if (a == "--ask-passphrase" || a == "--passphrase-prompt") opt.ask_passphrase = true;
+            else if (a == "--passphrase") {
+                if (i + 1 < argc) {
+                    std::string next = argv[i + 1];
+                    if (next.rfind("--", 0) != 0) opt.passphrase = argv[++i];
+                    else opt.ask_passphrase = true;
+                } else {
+                    opt.ask_passphrase = true;
+                }
+            } else if (a.rfind("--passphrase=", 0) == 0) {
+                opt.passphrase = a.substr(13);
+            } else if (a == "--checkpoint") opt.checkpoint = need("--checkpoint");
+            else if (a.rfind("--checkpoint=", 0) == 0) opt.checkpoint = a.substr(13);
             else if (a == "--words") {
                 std::string val = need("--words");
                 if (opt.mode == "gen" || opt.mode == "generate") {
@@ -1763,6 +1699,33 @@ int main(int argc, char **argv) {
             else { std::cerr << "Unknown arg: " << a << "\n"; usage(argv[0]); return 2; }
         }
 
+        // Wipe secret-bearing option strings on every exit path from here on.
+        ScopedSecureString guard_phrase(&opt.phrase);
+        ScopedSecureString guard_pass(&opt.passphrase);
+        ScopedSecureString guard_tmpl(&opt.tmpl);
+        ScopedSecureString guard_bag(&opt.bag);
+
+        if (opt.interactive && (opt.mode == "derive" || opt.mode == "check") && opt.phrase.empty()) {
+            std::string secret;
+            if (!read_secret_line("Mnemonic (12 or 24 words): ", secret)) {
+                std::cerr << "Failed to read mnemonic\n";
+                return 2;
+            }
+            opt.phrase = secret;
+            secure_wipe_string(secret);
+        }
+        if (opt.ask_passphrase) {
+            std::string secret;
+            if (!read_secret_line("BIP-39 passphrase: ", secret)) {
+                std::cerr << "Failed to read passphrase\n";
+                return 2;
+            }
+            opt.passphrase = secret;
+            secure_wipe_string(secret);
+        }
+        std::string passphrase_nfkd = to_nfkd(opt.passphrase);
+        ScopedSecureString guard_pass_nfkd(&passphrase_nfkd);
+
         if (opt.info) {
             SolverConfig cfg;
             bool all_fixed = false;
@@ -1781,19 +1744,26 @@ int main(int argc, char **argv) {
         }
         if (opt.mode == "derive" || opt.mode == "check") {
             if (opt.phrase.empty()) { std::cerr << "--phrase required\n"; return 2; }
-            std::istringstream iss(opt.phrase);
             std::vector<int> idx;
-            std::string w;
-            while (iss >> w) {
-                auto it = g_index.find(w);
-                if (it == g_index.end()) { std::cerr << "Invalid BIP-39 word: " << w << "\n"; return 1; }
-                idx.push_back(it->second);
+            std::string bad_word;
+            if (!phrase_to_indices(opt.phrase, idx, bad_word)) {
+                std::cerr << "Invalid BIP-39 word: " << bad_word << "\n";
+                return 1;
             }
             int nwords = (int)idx.size();
             if (nwords != 12 && nwords != 24) {
                 std::cerr << "Need 12 or 24 words, got " << idx.size() << "\n";
                 return 1;
             }
+            // Canonical mnemonic sentence for seed derivation: NFKD words
+            // joined by single ASCII spaces, so extra whitespace or U+3000 in
+            // user input cannot change the derived wallet.
+            std::string canonical_phrase;
+            for (int i = 0; i < nwords; ++i) {
+                if (i) canonical_phrase.push_back(' ');
+                canonical_phrase += g_words[(size_t)idx[i]];
+            }
+            ScopedSecureString canonical_phrase_guard(&canonical_phrase);
             int cs_bits = (nwords == 12) ? 4 : 8;
             int ent_len = (nwords == 12) ? 16 : 32;
             uint32_t words[8];
@@ -1825,10 +1795,11 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 unsigned char seed[64];
-                if (!mnemonic_to_seed(opt.phrase, seed)) {
+                if (!bip39_mnemonic_to_seed(canonical_phrase, passphrase_nfkd, seed)) {
                     std::cerr << "derive failed\n";
                     return 1;
                 }
+                ScopedSecretBytes seed_guard(seed, sizeof(seed));
                 std::cout << "chain:  " << chain_name(chain);
                 if (chain == CHAIN_BITCOIN || chain == CHAIN_LITECOIN ||
                     chain == CHAIN_BITCOIN_CASH) {
@@ -1874,6 +1845,8 @@ int main(int argc, char **argv) {
                         std::cout << "account-xpub (" << acct << "): " << xpub << "\n";
                     }
                 }
+                if (!opt.quiet)
+                    std::cerr << "warning: output contains private keys and recovery material\n";
             }
             return 0;
         }
@@ -1939,6 +1912,7 @@ int main(int argc, char **argv) {
                 unsigned char digest[SHA256_DIGEST_LENGTH];
                 SHA256(entropy, (size_t)ent_len, digest);
                 std::string phrase;
+                ScopedSecureString phrase_guard(&phrase);
                 for (int w = 0; w < nwords; ++w) {
                     uint32_t v = 0;
                     for (int b = 0; b < 11; ++b) {
@@ -1993,20 +1967,30 @@ int main(int argc, char **argv) {
             if (opt.bag.empty()) { std::cerr << "anagram needs --bag \"<words>\"\n"; return 2; }
             std::vector<int> pool;
             {
-                std::istringstream iss(opt.bag); std::string w;
+                std::string bag_norm = to_nfkd(opt.bag);
+                std::istringstream iss(bag_norm); std::string w;
                 while (iss >> w) {
                     auto it = g_index.find(w);
-                    if (it == g_index.end()) { std::cerr << "Invalid BIP-39 word in --bag: " << w << "\n"; return 1; }
+                    if (it == g_index.end()) {
+                        std::cerr << "Invalid BIP-39 word in --bag: " << w << "\n";
+                        secure_wipe_string(bag_norm);
+                        return 1;
+                    }
                     pool.push_back(it->second);
                 }
+                secure_wipe_string(bag_norm);
             }
 
             int base_idx[24]; for (int &x : base_idx) x = -1;
             std::vector<int> blank_pos;
             int nwords;
             if (!opt.tmpl.empty()) {
-                std::istringstream iss(opt.tmpl); std::vector<std::string> toks; std::string t;
+                std::string tmpl_norm = to_nfkd(opt.tmpl);
+                std::istringstream iss(tmpl_norm); std::vector<std::string> toks; std::string t;
+                ScopedSecureStrings toks_guard(&toks);
                 while (iss >> t) toks.push_back(t);
+                secure_wipe_string(t);
+                secure_wipe_string(tmpl_norm);
                 if (toks.size() != 12 && toks.size() != 24) {
                     std::cerr << "--template needs 12 or 24 tokens, got " << toks.size() << "\n"; return 2;
                 }
@@ -2016,7 +2000,8 @@ int main(int argc, char **argv) {
                     else {
                         auto it = g_index.find(toks[i]);
                         if (it == g_index.end()) { std::cerr << "--template position " << (i + 1)
-                            << ": not a BIP-39 word: " << toks[i] << "\n"; return 2; }
+                            << ": not a BIP-39 word: " << toks[i] << "\n";
+                            return 2; }
                         base_idx[i] = it->second;
                     }
                 }
@@ -2047,12 +2032,14 @@ int main(int argc, char **argv) {
             std::atomic<size_t> fi{0};
             std::mutex res_mtx;
             std::string found_phrase, found_path; DerivedResult found_result; bool found = false;
+            ScopedSecureString found_phrase_guard(&found_phrase);
             auto t0 = std::chrono::steady_clock::now();
 
             auto worker = [&]() {
                 set_worker_thread_qos();
                 int idx[24];
                 unsigned char seed[64];
+                ScopedSecretBytes seed_guard(seed, sizeof(seed));
                 uint64_t local = 0;
                 while (!stop.load(std::memory_order_relaxed)) {
                     size_t u = fi.fetch_add(1, std::memory_order_relaxed);
@@ -2076,7 +2063,7 @@ int main(int argc, char **argv) {
                         if (checksum_valid_idx(idx, nwords)) {
                             std::string phrase;
                             for (int i = 0; i < nwords; ++i) { if (i) phrase.push_back(' '); phrase += g_words[idx[i]]; }
-                            if (mnemonic_to_seed(phrase, seed)) {
+                            if (bip39_mnemonic_to_seed(phrase, passphrase_nfkd, seed)) {
                                 for (size_t k = 0; k < paths.size(); ++k) {
                                     DerivedResult d;
                                     if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) continue;
@@ -2089,6 +2076,7 @@ int main(int argc, char **argv) {
                                     }
                                 }
                             }
+                            secure_wipe_string(phrase);
                         }
                     } while (std::next_permutation(rem.begin(), rem.end()) &&
                              !stop.load(std::memory_order_relaxed));
@@ -2102,7 +2090,7 @@ int main(int argc, char **argv) {
             for (unsigned int i = 0; i < nthr; ++i) th.emplace_back(worker);
             for (auto &t : th) t.join();
 
-            if (found) { print_found(found_phrase, chain, addr_type, found_path, found_result); return 0; }
+            if (found) { print_found(found_phrase, chain, addr_type, found_path, found_result, opt.quiet); return 0; }
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::cerr << "No matching arrangement found. elapsed=" << elapsed << "s\n";
             return 1;
@@ -2144,6 +2132,7 @@ int main(int argc, char **argv) {
         // All blank words fixed: just check one phrase.
         if (all_fixed || cfg.nvar == 0) {
             std::string phrase;
+            ScopedSecureString phrase_guard(&phrase);
             phrase_into(0, cfg, phrase);
             unsigned char digest[SHA256_DIGEST_LENGTH];
             unsigned char entropy[32];
@@ -2165,10 +2154,11 @@ int main(int argc, char **argv) {
             std::cout << "Phrase checksum VALID\n" << phrase << "\n";
             if (have_target) {
                 unsigned char seed[64];
-                if (!mnemonic_to_seed(phrase, seed)) {
+                if (!bip39_mnemonic_to_seed(phrase, passphrase_nfkd, seed)) {
                     std::cerr << "derive failed\n";
                     return 1;
                 }
+                ScopedSecretBytes seed_guard(seed, sizeof(seed));
                 bool found = false;
                 for (size_t k = 0; k < paths.size(); ++k) {
                     DerivedResult d;
@@ -2178,7 +2168,7 @@ int main(int argc, char **argv) {
                     }
                     std::cout << "path:   " << d.path << "\naddress: " << d.address << "\n";
                     if (derived_matches(d, target)) {
-                        print_found(phrase, chain, addr_type, d.path, d);
+                        print_found(phrase, chain, addr_type, d.path, d, opt.quiet);
                         found = true;
                     }
                 }
@@ -2192,6 +2182,126 @@ int main(int argc, char **argv) {
         uint64_t max_count = total_space - opt.start;
         uint64_t count = opt.have_count ? std::min(opt.count, max_count) : max_count;
         if (count == 0) { std::cerr << "Nothing to scan\n"; return 2; }
+
+        // --- Checkpoint setup / resume validation -------------------------
+        // The checkpoint stores only public metadata plus a SHA-256 hash of
+        // the canonical search configuration (which includes the template,
+        // passphrase and target). None of those secrets are written to disk.
+        CheckpointState cp_state;
+        std::string cp_hash;
+        bool cp_enabled = !opt.checkpoint.empty();
+        uint64_t cp_done_base = 0;
+        uint64_t scan_start = opt.start;
+        uint64_t scan_count = count;
+        if (cp_enabled) {
+            std::string canon;
+            auto add_field = [&](const char *k, const std::string &v) {
+                canon += k;
+                canon.push_back('=');
+                canon += std::to_string(v.size());
+                canon.push_back(':');
+                canon += v;
+                canon.push_back('\n');
+            };
+            std::string tmpl_norm = to_nfkd(opt.tmpl);
+            add_field("mode", opt.mode);
+            add_field("template", tmpl_norm);
+            secure_wipe_string(tmpl_norm);
+            add_field("chain", chain_name(chain));
+            add_field("address_type", addr_type_name(addr_type));
+            std::string paths_join;
+            for (size_t i = 0; i < path_strs.size(); ++i) {
+                if (i) paths_join.push_back(',');
+                paths_join += path_strs[i];
+            }
+            add_field("paths", paths_join);
+            add_field("target", target.canonical);
+            add_field("xpub", target.is_xpub ? "1" : "0");
+            add_field("passphrase", passphrase_nfkd);
+            add_field("start", std::to_string(opt.start));
+            add_field("count", std::to_string(count));
+            add_field("total", std::to_string(cfg.total));
+            add_field("nwords", std::to_string(cfg.nwords));
+            add_field("cs_bits", std::to_string(cfg.cs_bits));
+            cp_hash = checkpoint_config_hash(canon);
+            secure_wipe_string(canon);
+
+            if (checkpoint_exists(opt.checkpoint)) {
+                std::string err;
+                if (!checkpoint_load(opt.checkpoint, cp_state, err)) {
+                    std::cerr << "Checkpoint error: " << err << "\n";
+                    return 2;
+                }
+                if (cp_state.config_hash != cp_hash) {
+                    std::cerr << "Checkpoint configuration mismatch for " << opt.checkpoint
+                              << " (template, passphrase, target, paths, chain, or range changed)\n";
+                    return 2;
+                }
+                if (cp_state.mode != opt.mode ||
+                    cp_state.chain != chain_name(chain) ||
+                    cp_state.address_type != addr_type_name(addr_type) ||
+                    cp_state.paths != paths_join ||
+                    cp_state.start != opt.start || cp_state.count != count ||
+                    cp_state.nwords != (uint64_t)cfg.nwords ||
+                    cp_state.cs_bits != (uint64_t)cfg.cs_bits ||
+                    cp_state.total != cfg.total) {
+                    std::cerr << "Checkpoint metadata is inconsistent with the requested search\n";
+                    return 2;
+                }
+                cp_done_base = cp_state.done;
+                scan_start = cp_state.next_counter;
+                scan_count = count - cp_state.done;
+                if (!opt.quiet) {
+                    std::cerr << "resuming checkpoint: done=" << cp_state.done
+                              << " next_counter=" << scan_start
+                              << " remaining=" << scan_count << "\n";
+                }
+                if (scan_count == 0) {
+                    std::cerr << "Checkpoint search already complete\n";
+                    return opt.mode == "target" ? 1 : 0;
+                }
+            } else {
+                cp_state.version = 1;
+                cp_state.mode = opt.mode;
+                cp_state.chain = chain_name(chain);
+                cp_state.address_type = addr_type_name(addr_type);
+                cp_state.paths = paths_join;
+                cp_state.config_hash = cp_hash;
+                cp_state.nwords = (uint64_t)cfg.nwords;
+                cp_state.cs_bits = (uint64_t)cfg.cs_bits;
+                cp_state.total = cfg.total;
+                cp_state.start = opt.start;
+                cp_state.count = count;
+                cp_state.done = 0;
+                cp_state.next_counter = opt.start;
+                cp_state.checksum_matches = 0;
+                cp_state.matches_written = 0;
+                std::string err;
+                if (!checkpoint_save(opt.checkpoint, cp_state, err)) {
+                    std::cerr << "Checkpoint error: " << err << "\n";
+                    return 2;
+                }
+            }
+        }
+        auto cp_flush = [&](uint64_t progress_done, uint64_t cs_total,
+                            uint64_t printed_total) -> bool {
+            if (!cp_enabled) return true;
+            cp_state.done = cp_done_base + progress_done;
+            cp_state.next_counter = opt.start + cp_state.done;
+            cp_state.checksum_matches = cs_total;
+            cp_state.matches_written = printed_total;
+            std::string err;
+            if (!checkpoint_save(opt.checkpoint, cp_state, err)) {
+                std::cerr << "Checkpoint write error: " << err << "\n";
+                return false;
+            }
+            return true;
+        };
+        auto cp_complete = [&]() {
+            if (!cp_enabled) return;
+            std::remove(opt.checkpoint.c_str());
+            std::remove((opt.checkpoint + ".tmp").c_str());
+        };
 
         // GPU-accelerated secp256k1 derivation path. CPU filters candidates by
         // checksum, runs BIP32 CKD and (optionally shared) PBKDF2; the active
@@ -2244,22 +2354,29 @@ int main(int argc, char **argv) {
                 std::vector<unsigned char> seeds; seeds.reserve(CHUNK * 64);
                 std::vector<uint64_t> ctrs; ctrs.reserve(CHUNK);
                 bool found = false;
-                std::string found_phrase; DerivedResult found_d; size_t found_path = 0;
+                std::string found_phrase; ScopedSecureString found_phrase_guard(&found_phrase);
+                DerivedResult found_d; size_t found_path = 0;
                 auto t_begin = std::chrono::steady_clock::now();
-                uint64_t cs_matches = 0;
+                uint64_t cs_matches = cp_enabled ? cp_state.checksum_matches : 0;
                 bool gpu_fail = false;
                 bool pbkdf2_offload = backend->caps().pbkdf2 && !opt.cpu_pbkdf2;
+                auto wipe_seeds = [&]() {
+                    if (!seeds.empty()) secure_wipe(seeds.data(), seeds.size());
+                    seeds.clear();
+                    ctrs.clear();
+                };
                 auto flush = [&]() {
                     size_t cnt = ctrs.size();
-                    if (!cnt || found) { seeds.clear(); ctrs.clear(); return; }
+                    if (!cnt || found) { wipe_seeds(); return; }
                     for (size_t p = 0; p < paths.size() && !found; ++p) {
                         std::vector<std::string> addr;
                         if (!gpu_secp_addresses(*backend, seeds.data(), cnt, paths[p], chain, addr_type, hw, addr)) {
-                            gpu_fail = true; return;
+                            gpu_fail = true; wipe_seeds(); return;
                         }
                         for (size_t i = 0; i < cnt; ++i) {
                             if (!addr[i].empty() && addr[i] == target.canonical) {
                                 unsigned char sd[64]; memcpy(sd, seeds.data() + i * 64, 64);
+                                ScopedSecretBytes sd_guard(sd, sizeof(sd));
                                 DerivedResult d;
                                 derive_chain(sd, chain, addr_type, paths[p], path_strs[p], d);
                                 found = true; found_d = d; found_path = p;
@@ -2268,18 +2385,18 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    seeds.clear(); ctrs.clear();
+                    wipe_seeds();
                 };
                 if (!opt.quiet) {
                     std::cerr << "mode=target(gpu-secp) chain=" << chain_name(chain)
-                              << " unknowns=" << cfg.nvar << " search_space=" << count
+                              << " unknowns=" << cfg.nvar << " search_space=" << scan_count
                               << " device=" << dev_name << "\n";
                 }
                 // Each window of counters yields ~CHUNK checksum-valid phrases.
                 uint64_t cs_denom = 1ull << cfg.cs_bits;
                 uint64_t window = CHUNK * cs_denom;
-                for (uint64_t base = 0; base < count && !found && !gpu_fail; base += window) {
-                    uint64_t wcount = std::min<uint64_t>(window, count - base);
+                for (uint64_t base = 0; base < scan_count && !found && !gpu_fail; base += window) {
+                    uint64_t wcount = std::min<uint64_t>(window, scan_count - base);
                     // 1. Parallel checksum filter: collect valid (ctr, phrase) in
                     //    counter order (PBKDF2 deferred so GPU + CPU can share it).
                     std::vector<std::vector<uint64_t>> tctr(hw);
@@ -2292,7 +2409,7 @@ int main(int argc, char **argv) {
                         gens.emplace_back([&, t, a, bnd]() {
                             int idx[24];
                             for (size_t j = a; j < bnd; ++j) {
-                                uint64_t ctr = opt.start + base + j;
+                                uint64_t ctr = scan_start + base + j;
                                 fill_idx(ctr, cfg, idx);
                                 if (!checksum_valid_idx(idx, nwords)) continue;
                                 std::string ph; ph.reserve(200);
@@ -2321,37 +2438,55 @@ int main(int argc, char **argv) {
                         std::thread gpu_pbk_thread;
                         if (gshare > 0) {
                             gpu_pbk_thread = std::thread([&]() {
-                                if (!backend->pbkdf2_batch(vph, 0, gshare, seeds.data()))
+                                if (!backend->pbkdf2_batch(vph, 0, gshare, passphrase_nfkd, seeds.data()))
                                     gpu_pbk_ok = false;
                             });
                         }
                         parallel_for(cnt - gshare, hw, [&](size_t a, size_t b) {
                             unsigned char sd[64];
+                            ScopedSecretBytes sd_guard(sd, sizeof(sd));
                             for (size_t i = gshare + a; i < gshare + b; ++i)
-                                if (mnemonic_to_seed(vph[i], sd)) memcpy(&seeds[i * 64], sd, 64);
+                                if (bip39_mnemonic_to_seed(vph[i], passphrase_nfkd, sd))
+                                    memcpy(&seeds[i * 64], sd, 64);
                         });
                         if (gpu_pbk_thread.joinable()) gpu_pbk_thread.join();
                         if (!gpu_pbk_ok) {
-                            // Backend PBKDF2 failed; derive that share on the CPU.
+                            // Backend PBKDF2 failed (or passphrase too long for GPU);
+                            // derive that share on the CPU.
                             parallel_for(gshare, hw, [&](size_t a, size_t b) {
                                 unsigned char sd[64];
+                                ScopedSecretBytes sd_guard(sd, sizeof(sd));
                                 for (size_t i = a; i < b; ++i)
-                                    if (mnemonic_to_seed(vph[i], sd)) memcpy(&seeds[i * 64], sd, 64);
+                                    if (bip39_mnemonic_to_seed(vph[i], passphrase_nfkd, sd))
+                                        memcpy(&seeds[i * 64], sd, 64);
                             });
                             pbkdf2_offload = false;
                         }
                         // 3. GPU EC + parallel CKD/affine + compare.
                         flush();
                     }
+                    for (auto &s : vph) secure_wipe_string(s);
+                    vph.clear();
+                    for (auto &row : tph)
+                        for (auto &s : row) secure_wipe_string(s);
+                    tph.clear();
+                    if (!gpu_fail && !found) {
+                        if (!cp_flush(base + wcount, cs_matches, 0)) return 1;
+                    }
                     if (opt.seconds > 0) {
                         double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
                         if (el >= opt.seconds) break;
                     }
                 }
+                wipe_seeds();
                 if (gpu_fail) { std::cerr << "GPU secp derivation failed\n"; return 1; }
-                if (found) { print_found(found_phrase, chain, addr_type, found_d.path, found_d); return 0; }
+                if (found) {
+                    cp_complete();
+                    print_found(found_phrase, chain, addr_type, found_d.path, found_d, opt.quiet);
+                    return 0;
+                }
                 double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
-                std::cerr << "No match in scanned range. scanned=" << count
+                std::cerr << "No match in scanned range. scanned=" << scan_count
                           << " checksum_matches=" << cs_matches << " elapsed=" << el << "s\n";
                 return 1;
             }
@@ -2456,7 +2591,10 @@ int main(int argc, char **argv) {
 
         // Target mode normally derives BIP-39 seeds with the Metal PBKDF2
         // kernel, then uses the CPU only for SLIP-0010/BIP32 key derivation.
-        bool use_gpu_pbkdf2 = (opt.mode == "target" && !opt.cpu_pbkdf2);
+        // Very long NFKD passphrases do not fit one SHA-512 salt block, so
+        // those fall back to the CPU PBKDF2 path.
+        bool use_gpu_pbkdf2 = (opt.mode == "target" && !opt.cpu_pbkdf2 &&
+                               passphrase_nfkd.size() <= BIP39_GPU_MAX_PASSPHRASE);
         id<MTLComputePipelineState> seed_pso = nil;
         SeedSlot slots[2];
         if (use_gpu_pbkdf2) {
@@ -2484,11 +2622,12 @@ int main(int argc, char **argv) {
         }
 
         auto t_begin = std::chrono::steady_clock::now();
-        uint64_t done = 0;        // counter values scanned
-        uint64_t printed = 0;     // scan matches printed
-        uint64_t checksum_matches = 0;
+        uint64_t done = 0;        // counter values scanned (relative to scan_start)
+        uint64_t printed = cp_enabled ? cp_state.matches_written : 0; // scan matches printed
+        uint64_t checksum_matches = cp_enabled ? cp_state.checksum_matches : 0;
         bool found = false;
         std::string found_phrase;
+        ScopedSecureString found_phrase_guard(&found_phrase);
         std::string found_path;
         DerivedResult found_result;
 
@@ -2523,6 +2662,7 @@ int main(int argc, char **argv) {
             auto cpu_worker = [&]() {
                 set_worker_thread_qos();
                 unsigned char seed[64];
+                ScopedSecretBytes seed_guard(seed, sizeof(seed));
                 while (!stop.load(std::memory_order_relaxed)) {
                     size_t c = cursor.fetch_add(CPU_GRAIN, std::memory_order_relaxed);
                     if (c >= n) break;
@@ -2531,12 +2671,16 @@ int main(int argc, char **argv) {
                         if (stop.load(std::memory_order_relaxed)) return;
                         std::string phrase;
                         phrase_into(mt[i], cfg, phrase);
-                        if (!mnemonic_to_seed(phrase, seed)) continue;
-                        for (size_t k = 0; k < paths.size(); ++k) {
-                            DerivedResult d;
-                            if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) continue;
-                            if (derived_matches(d, target)) { set_found(phrase, d); return; }
+                        bool matched = false;
+                        if (bip39_mnemonic_to_seed(phrase, passphrase_nfkd, seed)) {
+                            for (size_t k = 0; k < paths.size(); ++k) {
+                                DerivedResult d;
+                                if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) continue;
+                                if (derived_matches(d, target)) { set_found(phrase, d); matched = true; break; }
+                            }
                         }
+                        secure_wipe_string(phrase);
+                        if (matched) return;
                     }
                 }
             };
@@ -2547,12 +2691,14 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < slot.ctrs.size(); ++i) {
                     if (stop.load(std::memory_order_relaxed)) return;
                     unsigned char seed[64];
+                    ScopedSecretBytes seed_guard(seed, sizeof(seed));
                     memcpy(seed, seeds + i * 64, 64);
                     for (size_t k = 0; k < paths.size(); ++k) {
                         DerivedResult d;
                         if (!derive_chain(seed, chain, addr_type, paths[k], path_strs[k], d, target.is_xpub)) continue;
                         if (derived_matches(d, target)) {
                             std::string phrase;
+                            ScopedSecureString phrase_guard(&phrase);
                             phrase_into(slot.ctrs[i], cfg, phrase);
                             set_found(phrase, d);
                             return;
@@ -2593,9 +2739,21 @@ int main(int argc, char **argv) {
                         rec[0] = (unsigned char)(len & 0xff);
                         rec[1] = (unsigned char)(len >> 8);
                         memcpy(rec + 2, phrase.data(), len);
+                        secure_wipe_string(phrase);
                     }
-                    SeedParams sp; sp.stride = (uint32_t)SEED_STRIDE; sp.base = 0; sp.count = (uint32_t)cnt;
+                    SeedParams sp;
+                    memset(&sp, 0, sizeof(sp));
+                    sp.stride = (uint32_t)SEED_STRIDE;
+                    sp.base = 0;
+                    sp.count = (uint32_t)cnt;
+                    if (!seed_params_set_salt(sp, passphrase_nfkd)) {
+                        secure_wipe(&sp, sizeof(sp));
+                        std::cerr << "Internal error: GPU PBKDF2 salt overflow\n";
+                        gpu_err = true;
+                        break;
+                    }
                     memcpy([slot.spbuf contents], &sp, sizeof(sp));
+                    secure_wipe(&sp, sizeof(sp));
                     id<MTLCommandBuffer> scb = [queue commandBuffer];
                     id<MTLComputeCommandEncoder> senc = [scb computeCommandEncoder];
                     [senc setComputePipelineState:seed_pso];
@@ -2636,6 +2794,14 @@ int main(int argc, char **argv) {
                 for (unsigned int i = 0; i < hw; ++i) th.emplace_back(cpu_worker);
             }
             for (auto &t : th) t.join();
+            if (use_gpu_pbkdf2) {
+                for (int s = 0; s < 2; ++s) {
+                    SeedSlot &slot = slots[s];
+                    if (slot.pwbuf) secure_wipe([slot.pwbuf contents], SEED_CHUNK * SEED_STRIDE);
+                    if (slot.seedbuf) secure_wipe([slot.seedbuf contents], SEED_CHUNK * 64);
+                    if (slot.spbuf) secure_wipe([slot.spbuf contents], sizeof(SeedParams));
+                }
+            }
             return stop.load();
         };
 
@@ -2650,8 +2816,9 @@ int main(int argc, char **argv) {
                       << " device=" << [[device name] UTF8String] << "\n";
         }
 
-        while (done < count && !found) {
-            uint64_t chunk = std::min(batch, count - done);
+        while (done < scan_count && !found) {
+            if (opt.mode == "scan" && stop_at_limit && printed >= limit) break;
+            uint64_t chunk = std::min(batch, scan_count - done);
             if (opt.seconds > 0) {
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
                 if (elapsed >= opt.seconds) break;
@@ -2671,7 +2838,7 @@ int main(int argc, char **argv) {
             }
             p.use_cand = cfg.use_cand ? 1u : 0u;
             p.max_matches = (uint32_t)cap_alloc;
-            p.start = opt.start + done;
+            p.start = scan_start + done;
             p.count = chunk;
             p.nvar = (uint32_t)cfg.nvar;
             p.cs_bits = (uint32_t)cfg.cs_bits;
@@ -2713,6 +2880,7 @@ int main(int argc, char **argv) {
             if (opt.mode == "scan") {
                 for (uint32_t i = 0; i < use && printed < limit; ++i) {
                     std::string phrase;
+                    ScopedSecureString phrase_guard(&phrase);
                     phrase_into(matches[i], cfg, phrase);
                     std::cout << "match[" << printed << "] ctr=" << matches[i] << " " << phrase << "\n";
                     std::cout << std::flush;
@@ -2725,12 +2893,15 @@ int main(int argc, char **argv) {
             }
 
             done += chunk;
+            if (!found) {
+                if (!cp_flush(done, checksum_matches, printed)) return 1;
+            }
 
             if (!opt.quiet && !found) {
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
                 double rate = (elapsed > 0) ? (double)done / elapsed : 0.0;
-                double pct = 100.0 * (double)done / (double)count;
-                double eta = (rate > 0) ? (double)(count - done) / rate : 0.0;
+                double pct = 100.0 * (double)done / (double)scan_count;
+                double eta = (rate > 0) ? (double)(scan_count - done) / rate : 0.0;
                 std::cerr << std::fixed << std::setprecision(2)
                           << "progress " << pct << "%  scanned=" << done
                           << "  rate=" << (rate / 1e6) << " MH/s"
@@ -2746,9 +2917,11 @@ int main(int argc, char **argv) {
         }
 
         if (found) {
-            print_found(found_phrase, chain, addr_type, found_path, found_result);
+            cp_complete();
+            print_found(found_phrase, chain, addr_type, found_path, found_result, opt.quiet);
             return 0;
         }
+        if (!cp_flush(done, checksum_matches, printed)) return 1;
         if (opt.mode == "target") {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
             double rate = (elapsed > 0) ? (double)done / elapsed : 0.0;
@@ -2784,22 +2957,24 @@ int main(int argc, char **argv) {
         }
         auto t_begin = std::chrono::steady_clock::now();
         uint64_t done_ctr = 0;
-        uint64_t checksum_matches_local = 0;
-        uint64_t printed_local = 0;
+        uint64_t checksum_matches_local = cp_enabled ? cp_state.checksum_matches : 0;
+        uint64_t printed_local = cp_enabled ? cp_state.matches_written : 0;
         bool found_local = false;
         std::string found_phrase_local;
+        ScopedSecureString found_phrase_local_guard(&found_phrase_local);
         std::string found_path_local;
         DerivedResult found_result_local;
         std::vector<uint64_t> batch_matches;
         std::vector<std::string> batch_phrases;
         std::vector<unsigned char> batch_seeds;
 
-        while (done_ctr < count && !found_local) {
+        while (done_ctr < scan_count && !found_local) {
+            if (opt.mode == "scan" && stop_at_limit && printed_local >= limit) break;
             if (opt.seconds > 0) {
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
                 if (elapsed >= opt.seconds) break;
             }
-            uint64_t chunk = std::min<uint64_t>(batch, count - done_ctr);
+            uint64_t chunk = std::min<uint64_t>(batch, scan_count - done_ctr);
             Params p{};
             memcpy(p.base, cfg.base_words, sizeof(p.base));
             p.checksum = cfg.checksum;
@@ -2813,7 +2988,7 @@ int main(int argc, char **argv) {
             }
             p.use_cand = cfg.use_cand ? 1u : 0u;
             p.max_matches = (uint32_t)cap_alloc;
-            p.start = opt.start + done_ctr;
+            p.start = scan_start + done_ctr;
             p.count = chunk;
             p.nvar = (uint32_t)cfg.nvar;
             p.cs_bits = (uint32_t)cfg.cs_bits;
@@ -2839,26 +3014,31 @@ int main(int argc, char **argv) {
                     phrase_into(batch_matches[i], cfg, phrase);
                     std::cout << "match[" << printed_local << "] ctr=" << batch_matches[i] << " " << phrase << "\n";
                     std::cout << std::flush;
+                    secure_wipe_string(phrase);
                     ++printed_local;
                 }
                 done_ctr += chunk;
+                if (!cp_flush(done_ctr, checksum_matches_local, printed_local)) return 1;
                 if (stop_at_limit && printed_local >= limit) break;
             } else {
                 const size_t n = batch_matches.size();
                 batch_phrases.resize(n);
                 for (size_t i = 0; i < n; ++i) phrase_into(batch_matches[i], cfg, batch_phrases[i]);
                 bool have_gpu_seeds = false;
-                if (!opt.cpu_pbkdf2 && backend->caps().pbkdf2 && n > 0) {
-                    batch_seeds.resize(n * 64);
-                    have_gpu_seeds = backend->pbkdf2_batch(batch_phrases, 0, n, batch_seeds.data());
+                if (!opt.cpu_pbkdf2 && backend->caps().pbkdf2 && n > 0 &&
+                    passphrase_nfkd.size() <= BIP39_GPU_MAX_PASSPHRASE) {
+                    batch_seeds.assign(n * 64, 0);
+                    have_gpu_seeds = backend->pbkdf2_batch(batch_phrases, 0, n, passphrase_nfkd, batch_seeds.data());
+                    if (!have_gpu_seeds) batch_seeds.clear();
                 }
                 for (size_t i = 0; i < n && !found_local; ++i) {
                     unsigned char seed_buf[64];
+                    ScopedSecretBytes seed_guard(seed_buf, sizeof(seed_buf));
                     const unsigned char *seed_ptr = nullptr;
                     if (have_gpu_seeds) {
                         seed_ptr = batch_seeds.data() + i * 64;
                     } else {
-                        if (!mnemonic_to_seed(batch_phrases[i], seed_buf)) continue;
+                        if (!bip39_mnemonic_to_seed(batch_phrases[i], passphrase_nfkd, seed_buf)) continue;
                         seed_ptr = seed_buf;
                     }
                     for (size_t pi = 0; pi < paths.size(); ++pi) {
@@ -2873,7 +3053,12 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
+                if (!batch_seeds.empty()) secure_wipe(batch_seeds.data(), batch_seeds.size());
+                for (auto &bp : batch_phrases) secure_wipe_string(bp);
                 done_ctr += chunk;
+                if (!found_local) {
+                    if (!cp_flush(done_ctr, checksum_matches_local, printed_local)) return 1;
+                }
             }
 
             if (!opt.quiet && !found_local) {
@@ -2887,9 +3072,11 @@ int main(int argc, char **argv) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
             double rate = (elapsed > 0) ? (double)done_ctr / elapsed : 0.0;
             if (found_local) {
-                print_found(found_phrase_local, chain, addr_type, found_path_local, found_result_local);
+                cp_complete();
+                print_found(found_phrase_local, chain, addr_type, found_path_local, found_result_local, opt.quiet);
                 return 0;
             }
+            if (!cp_flush(done_ctr, checksum_matches_local, printed_local)) return 1;
             if (opt.mode == "target") {
                 std::cerr << "No match in scanned range. scanned=" << done_ctr
                           << " checksum_matches=" << checksum_matches_local

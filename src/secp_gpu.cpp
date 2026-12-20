@@ -1,5 +1,6 @@
 #include "secp_gpu.h"
 #include "backend.h"
+#include "security.h"
 #include "util.h"
 
 #include <cstdint>
@@ -16,6 +17,8 @@ bool gpu_secp_addresses(bloodhound::ComputeBackend &backend,
     if (!backend.caps().secp256k1) return false;
 
     std::vector<unsigned char> priv(n * 32), cc(n * 32), jac(n * 96);
+    ScopedSecretBytes priv_guard(priv.data(), priv.size());
+    ScopedSecretBytes cc_guard(cc.data(), cc.size());
     std::vector<uint8_t> okv(n, 1);
     parallel_for(n, nthreads, [&](size_t a, size_t b) {
         for (size_t i = a; i < b; ++i)
@@ -27,6 +30,8 @@ bool gpu_secp_addresses(bloodhound::ComputeBackend &backend,
                 for (size_t i = a; i < b; ++i) {
                     if (!okv[i]) continue;
                     unsigned char nk[32], nch[32];
+                    ScopedSecretBytes nk_guard(nk, sizeof(nk));
+                    ScopedSecretBytes nch_guard(nch, sizeof(nch));
                     if (!bip32_ckd(&priv[i * 32], &cc[i * 32], step.index, true, nk, nch)) {
                         okv[i] = 0; continue;
                     }
@@ -44,6 +49,8 @@ bool gpu_secp_addresses(bloodhound::ComputeBackend &backend,
                     cpub[0] = (unsigned char)(0x02 | (Y[31] & 1));
                     memcpy(cpub + 1, X, 32);
                     unsigned char nk[32], nch[32];
+                    ScopedSecretBytes nk_guard(nk, sizeof(nk));
+                    ScopedSecretBytes nch_guard(nch, sizeof(nch));
                     if (!bip32_ckd_pub(&priv[i * 32], &cc[i * 32], step.index, cpub, nk, nch)) {
                         okv[i] = 0; continue;
                     }

@@ -1,4 +1,5 @@
 #include "cuda_backend.h"
+#include "bip39.h"
 #include "util.h"
 
 #ifndef BLOODHOUND_USE_CUDA
@@ -233,9 +234,13 @@ __global__ void bip39_seed_kernel(const uint8_t* pwbuf, SeedParams sp, uint8_t* 
     sha512_compress(opad, kb);
 
     uint64_t mb1[16] = {0};
-    mb1[0] = 0x6d6e656d6f6e6963ULL;
-    mb1[1] = 0x0000000180000000ULL;
-    mb1[15] = 1120ULL;
+    for (uint32_t i = 0; i < sp.salt_len; ++i)
+        mb1[i>>3] |= ((uint64_t)sp.salt[i]) << (56u - 8u*(i&7u));
+    uint32_t int_pos = sp.salt_len + 3u;
+    mb1[int_pos>>3] |= 0x01ULL << (56u - 8u*(int_pos&7u));
+    uint32_t pad_pos = sp.salt_len + 4u;
+    mb1[pad_pos>>3] |= 0x80ULL << (56u - 8u*(pad_pos&7u));
+    mb1[15] = (uint64_t)(128u + pad_pos) * 8ULL;
     uint64_t ih[8]; for (int i = 0; i < 8; ++i) ih[i] = ipad[i];
     sha512_compress(ih, mb1);
     uint64_t oh[8]; for (int i = 0; i < 8; ++i) oh[i] = opad[i];
@@ -527,12 +532,19 @@ public:
 
     bool pbkdf2_batch(const std::vector<std::string>& phrases,
                       size_t off, size_t n,
+                      const std::string& passphrase_nfkd,
                       unsigned char* out_seeds) override {
         if (n == 0) return true;
         cudaSetDevice(0);
         if (n > seed_cap_) {
-            if (d_pw_) cudaFree(d_pw_);
-            if (d_seed_) cudaFree(d_seed_);
+            if (d_pw_) {
+                cudaMemset(d_pw_, 0, seed_cap_ * SEED_STRIDE);
+                cudaFree(d_pw_); d_pw_ = nullptr;
+            }
+            if (d_seed_) {
+                cudaMemset(d_seed_, 0, seed_cap_ * 64);
+                cudaFree(d_seed_); d_seed_ = nullptr;
+            }
             seed_cap_ = n;
             if (cudaMalloc(&d_pw_, seed_cap_ * SEED_STRIDE) != cudaSuccess) return false;
             if (cudaMalloc(&d_seed_, seed_cap_ * 64) != cudaSuccess) return false;
@@ -546,13 +558,31 @@ public:
             rec[1] = (uint8_t)(len >> 8u);
             memcpy(rec + 2, ph.data(), len);
         }
-        if (cudaMemcpy(d_pw_, pw.data(), pw.size(), cudaMemcpyHostToDevice) != cudaSuccess) return false;
-        SeedParams sp; sp.stride = (uint32_t)SEED_STRIDE; sp.base = 0; sp.count = (uint32_t)n;
+        SeedParams sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.stride = (uint32_t)SEED_STRIDE;
+        sp.base = 0;
+        sp.count = (uint32_t)n;
+        if (!seed_params_set_salt(sp, passphrase_nfkd)) {
+            secure_wipe(pw.data(), pw.size());
+            secure_wipe(&sp, sizeof(sp));
+            return false;
+        }
+        if (cudaMemcpy(d_pw_, pw.data(), pw.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            secure_wipe(pw.data(), pw.size());
+            secure_wipe(&sp, sizeof(sp));
+            return false;
+        }
+        secure_wipe(pw.data(), pw.size());
         uint32_t thr = 128u;
         uint32_t blk = ((uint32_t)n + thr - 1u) / thr;
         bip39_seed_kernel<<<blk, thr>>>(d_pw_, sp, d_seed_);
-        if (cudaDeviceSynchronize() != cudaSuccess) return false;
-        return cudaMemcpy(out_seeds, d_seed_, n * 64, cudaMemcpyDeviceToHost) == cudaSuccess;
+        bool ok = (cudaDeviceSynchronize() == cudaSuccess);
+        secure_wipe(&sp, sizeof(sp));
+        if (ok) ok = (cudaMemcpy(out_seeds, d_seed_, n * 64, cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaMemset(d_pw_, 0, seed_cap_ * SEED_STRIDE);
+        cudaMemset(d_seed_, 0, seed_cap_ * 64);
+        return ok;
     }
 
     bool secp_scalarmult(const unsigned char* privs,
@@ -567,8 +597,14 @@ public:
                            cudaMemcpyHostToDevice) != cudaSuccess) return false;
         }
         if (n > secp_cap_) {
-            if (d_secp_in_) { cudaFree(d_secp_in_); d_secp_in_ = nullptr; }
-            if (d_secp_out_) { cudaFree(d_secp_out_); d_secp_out_ = nullptr; }
+            if (d_secp_in_) {
+                cudaMemset(d_secp_in_, 0, secp_cap_ * 32);
+                cudaFree(d_secp_in_); d_secp_in_ = nullptr;
+            }
+            if (d_secp_out_) {
+                cudaMemset(d_secp_out_, 0, secp_cap_ * 96);
+                cudaFree(d_secp_out_); d_secp_out_ = nullptr;
+            }
             secp_cap_ = n;
             if (cudaMalloc(&d_secp_in_, secp_cap_ * 32) != cudaSuccess) return false;
             if (cudaMalloc(&d_secp_out_, secp_cap_ * 96) != cudaSuccess) return false;
@@ -578,19 +614,22 @@ public:
         uint32_t thr = 256u;
         uint32_t blk = ((uint32_t)n + thr - 1u) / thr;
         secp_pub_comb_kernel<<<blk, thr>>>(d_secp_in_, d_secp_out_, (uint32_t)n, d_secp_table_);
-        if (cudaDeviceSynchronize() != cudaSuccess) return false;
-        return cudaMemcpy(jac_out, d_secp_out_, n * 96, cudaMemcpyDeviceToHost) == cudaSuccess;
+        bool ok = (cudaDeviceSynchronize() == cudaSuccess);
+        if (ok) ok = (cudaMemcpy(jac_out, d_secp_out_, n * 96, cudaMemcpyDeviceToHost) == cudaSuccess);
+        cudaMemset(d_secp_in_, 0, secp_cap_ * 32);
+        cudaMemset(d_secp_out_, 0, secp_cap_ * 96);
+        return ok;
     }
 
     std::string device_name() const override { return dev_name_.empty() ? "CUDA" : dev_name_; }
 
 private:
     void release_all() {
-        if (d_secp_out_) { cudaFree(d_secp_out_); d_secp_out_ = nullptr; }
-        if (d_secp_in_) { cudaFree(d_secp_in_); d_secp_in_ = nullptr; }
+        if (d_secp_out_) { cudaMemset(d_secp_out_, 0, secp_cap_ * 96); cudaFree(d_secp_out_); d_secp_out_ = nullptr; }
+        if (d_secp_in_) { cudaMemset(d_secp_in_, 0, secp_cap_ * 32); cudaFree(d_secp_in_); d_secp_in_ = nullptr; }
         if (d_secp_table_) { cudaFree(d_secp_table_); d_secp_table_ = nullptr; }
-        if (d_seed_) { cudaFree(d_seed_); d_seed_ = nullptr; }
-        if (d_pw_) { cudaFree(d_pw_); d_pw_ = nullptr; }
+        if (d_seed_) { cudaMemset(d_seed_, 0, seed_cap_ * 64); cudaFree(d_seed_); d_seed_ = nullptr; }
+        if (d_pw_) { cudaMemset(d_pw_, 0, seed_cap_ * SEED_STRIDE); cudaFree(d_pw_); d_pw_ = nullptr; }
         if (d_cand_) { cudaFree(d_cand_); d_cand_ = nullptr; }
         if (d_matches_) { cudaFree(d_matches_); d_matches_ = nullptr; }
         if (d_count_) { cudaFree(d_count_); d_count_ = nullptr; }

@@ -78,9 +78,16 @@ GPU backends accelerate secp256k1 public-key derivation with a batched comb kern
 # Generate checksum-valid phrases
 ./bloodhound generate --words 12 --count 10
 
-# Check / derive a complete phrase
+# Check / derive a complete phrase (optional BIP-39 passphrase)
 ./bloodhound check  --phrase "word1 ... word12"
-./bloodhound derive --phrase "word1 ... word12" --chain ethereum
+./bloodhound derive --phrase "word1 ... word12" --passphrase "optional" --chain ethereum
+
+# Hidden input: do not echo the mnemonic or passphrase to the terminal
+./bloodhound check  --interactive
+./bloodhound derive --interactive --ask-passphrase --chain ethereum
+
+# Resume a long scan from a checkpoint file
+./bloodhound scan --template 'word1 ? word3 ...' --checkpoint scan.cp
 ```
 
 Run `./bloodhound --help` for the full flag list.
@@ -119,6 +126,31 @@ Chain is auto-detected from the target address (override with `--chain`). Suppor
 ### Wordlists
 
 Bundled official BIP-39 lists live in `wordlists/` (English default): `english`, `spanish`, `french`, `italian`, `portuguese`, `czech`, `japanese`, `korean`. Select with `--wordlist <name>` or pass a path to any 2048-word list.
+
+Mnemonic input is Unicode NFKD normalized before word lookup and seed derivation, per BIP-39. This accepts the NFD wordlists (for example French, Spanish, Japanese, and Korean) as well as NFC text, compatibility characters, and Japanese ideographic spaces.
+
+### BIP-39 passphrases
+
+- `--passphrase STR` uses an optional BIP-39 passphrase (empty by default). Passphrases are UTF-8 NFKD normalized, so NFC and NFD spellings are equivalent.
+- `--ask-passphrase` (or a bare `--passphrase` with no value) reads the passphrase without terminal echo. When stdin is a pipe, one line is read without printing a prompt.
+- `--interactive` reads a mnemonic without terminal echo in `check` and `derive` modes.
+- A wrong passphrase is not an error: BIP-39 specifies that every passphrase yields a valid wallet, just a different one. For example, the standard test mnemonic `abandon ... about` with passphrase `TREZOR` derives Ethereum address `0x9c32f71d4db8fb9e1a58b0a80df79935e7256fa6` at `m/44'/60'/0'/0/0`, while the empty passphrase derives `0x9858effd232b4033e47d90003d41ec34ecaeda94`. Verify a passphrase against a known address before relying on a recovered wallet.
+
+### Checkpoints (`--checkpoint PATH`)
+
+`scan` and `target` can save public progress metadata to a checkpoint file and resume from it:
+
+- The file stores mode, chain, address type, derivation paths, word/checksum counts, range, progress counters, and a SHA-256 hash of the canonical search configuration. It never stores mnemonics, passphrases, private keys, or raw targets; changing any of those (or the template, paths, chain, or range) fails validation with a configuration mismatch error.
+- Corrupted or malformed checkpoints are rejected with an error instead of silently restarting or skipping work.
+- Progress is written atomically (temp file plus rename) after each scanned batch. Resuming continues from the next counter; a completed scan reports that the search is complete. When `target` finds a match, the checkpoint file is removed.
+- Keep the checkpoint path private too: although it contains no phrases or keys, its metadata reveals that a recovery search was run and its configuration hash.
+
+### Security and recovery material
+
+- Output from `derive`, `target`, and `anagram` contains recovery phrases and private keys. A warning is printed to stderr unless `--quiet` is used. Prefer output to a trusted local file or terminal, and never paste secrets into tickets, chats, or logs.
+- Command-line `--phrase` and `--passphrase` values can appear in shell history and process listings. Prefer `--interactive`, `--ask-passphrase`, or piping a line into stdin (for example from a password manager) when available.
+- Secret buffers in the derivation paths are wiped with libsodium (`sodium_memzero`) after use. This is best-effort: the operating system may still swap or hibernate memory, and GPU acceleration processes mnemonic candidates and passphrases in GPU memory.
+- Major GPU PBKDF2 paths support NFKD passphrases up to 107 bytes in a single SHA-512 salt block; longer passphrases automatically fall back to the CPU PBKDF2 path.
 
 ### Useful flags
 
@@ -159,10 +191,13 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+The unit suite checks official BIP-39 seed and master-key vectors for all eight bundled wordlists, the official Japanese NFKD passphrase vectors, official BIP-32 derivation vectors (including hardened paths and leading-zero keys), Unicode NFKD normalization, GPU salt layout, checkpoint hashing/validation corruption cases, and secret wiping. The CLI suite covers known passphrase addresses, wrong-passphrase wallet differences, hidden terminal input over a PTY, all wordlists and invalid words, NFC/NFD normalization, passphrase recovery/anagram flows, and checkpoint resume/mismatch/no-secret checks. Fixture sources and licenses are recorded in [`test-vectors/README.md`](test-vectors/README.md).
+
 After building the binary, you can also run the CLI suite and GPU selftests directly:
 
 ```sh
 bash tests/cli_test.sh ./bloodhound
+BLOODHOUND_BACKEND=metal bash tests/cli_test.sh ./bloodhound   # run CLI suite against Metal device scans
 ./bloodhound fe-selftest --count 1024
 ./bloodhound secp-selftest --count 200000                 # auto-selected backend
 ./bloodhound secp-selftest --backend opencl --count 4096  # specific backend

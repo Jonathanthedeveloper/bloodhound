@@ -196,6 +196,8 @@ struct SeedParams {
     uint stride;   // bytes per password record in pwbuf (2-byte length + bytes)
     uint base;     // global candidate index of first thread
     uint count;    // candidates in this dispatch
+    uint salt_len; // bytes in salt ("mnemonic" + NFKD passphrase), max 115
+    uchar salt[116];
 };
 
 constant ulong K512[80] = {
@@ -336,12 +338,15 @@ kernel void bip39_seed_kernel(device const uchar *pwbuf [[buffer(0)]],
     ulong opad[8]; for (int i=0;i<8;i++) opad[i]=IV512[i];
     sha512_compress(opad, kb);
 
-    // U1 = HMAC(password, "mnemonic" || 00000001)
+    // U1 = HMAC(password, salt || 00000001), salt = "mnemonic" + passphrase
     ulong mb1[16];
     for (int i=0;i<16;i++) mb1[i]=0;
-    mb1[0]=0x6d6e656d6f6e6963UL; // "mnemonic"
-    mb1[1]=0x0000000180000000UL; // 00000001 + 0x80 pad
-    mb1[15]=1120UL;              // (128 + 12) * 8 bits
+    for (uint i=0;i<sp.salt_len;i++) mb1[i>>3] |= ((ulong)sp.salt[i]) << (56 - 8*(i&7));
+    uint int_pos = sp.salt_len + 3;  // last byte of big-endian 32-bit INT(1)
+    mb1[int_pos>>3] |= 0x01UL << (56 - 8*(int_pos&7));
+    uint pad_pos = sp.salt_len + 4;
+    mb1[pad_pos>>3] |= 0x80UL << (56 - 8*(pad_pos&7));
+    mb1[15] = (ulong)(128 + pad_pos) * 8UL;
     ulong ih[8]; for (int i=0;i<8;i++) ih[i]=ipad[i];
     sha512_compress(ih, mb1);
     ulong oh[8]; for (int i=0;i<8;i++) oh[i]=opad[i];
