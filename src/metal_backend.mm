@@ -34,9 +34,12 @@
 id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe) {
     size_t slash = exe.find_last_of('/');
     std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-    std::string path = dir + "/secp256k1.metal";
-    std::ifstream kf(path);
-    if (!kf) { std::cerr << "Cannot open " << path << "\n"; return nil; }
+    const char *name = "secp256k1.metal";
+    std::string candidates[] = {dir + "/" + name, dir + "/src/" + name, std::string("src/") + name};
+    std::ifstream kf;
+    std::string path;
+    for (const auto &c : candidates) { kf.open(c); if (kf) { path = c; break; } kf.clear(); }
+    if (!kf) { std::cerr << "Cannot open " << name << " (looked next to executable and in src/)\n"; return nil; }
     std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
     NSError *err = nil;
     MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];

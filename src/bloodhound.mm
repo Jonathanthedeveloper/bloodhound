@@ -3018,9 +3018,12 @@ int main(int argc, char **argv) {
         // Load the kernel source and compile it with the Metal runtime
         // compiler. This avoids requiring the optional offline Metal
         // toolchain (`xcrun metal`) to be installed.
-        std::string libpath = dir + "/sha256_scan.metal";
-        std::ifstream kf(libpath);
-        if (!kf) { std::cerr << "Cannot open kernel source: " << libpath << "\n"; return 1; }
+        const char *kname = "sha256_scan.metal";
+        std::string candidates[] = {dir + "/" + kname, dir + "/src/" + kname, std::string("src/") + kname};
+        std::ifstream kf;
+        std::string libpath;
+        for (const auto &c : candidates) { kf.open(c); if (kf) { libpath = c; break; } kf.clear(); }
+        if (!kf) { std::cerr << "Cannot open kernel source: " << kname << " (looked next to executable and in src/)\n"; return 1; }
         std::string ksrc((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
         NSError *err = nil;
         MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
