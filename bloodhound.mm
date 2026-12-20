@@ -1573,6 +1573,7 @@ struct Options {
     std::string xpub;   // target: match against an account extended public key
     uint32_t gap = 0;   // target: also try address indices 0..gap (last path element)
     std::string wordlist;  // --wordlist PATH: use PATH instead of <exe-dir>/english.txt
+    std::string backend = "auto"; // auto|cpu|metal
 };
 
 static void usage(const char *argv0) {
@@ -1613,6 +1614,7 @@ static void usage(const char *argv0) {
         << "  --threads N        threads in grid (default 65536)\n"
         << "  --cpu-pbkdf2       target mode: force the pure-CPU derivation path\n"
         << "                     (secp256k1 chains default to GPU EC + CPU PBKDF2)\n"
+        << "  --backend NAME     compute backend: auto|cpu|metal|vulkan|cuda|opencl (default: auto)\n"
         << "  --wordlist PATH    use PATH instead of <exe-dir>/wordlists/english.txt\n"
         << "                     (bare language names also work, e.g. --wordlist spanish;\n"
         << "                     the wordlists are bundled in <exe-dir>/wordlists) or any\n"
@@ -2792,7 +2794,28 @@ int main(int argc, char **argv) {
             else if (a == "--phrase") opt.phrase = need("--phrase");
             else if (a == "--words") {
                 std::string val = need("--words");
-                if (opt.mode == "gen" || opt.mode == "generate") {
+                if (opt.backend != "auto" && opt.backend != "cpu" && opt.backend != "metal" &&
+            opt.backend != "vulkan" && opt.backend != "cuda" && opt.backend != "opencl") {
+            std::cerr << "Unknown --backend: " << opt.backend << " (expected auto|cpu|metal|vulkan|cuda|opencl)\n";
+            return 2;
+        }
+        if (opt.backend == "cpu") opt.cpu_pbkdf2 = true;
+#if !BLOODHOUND_HAS_METAL
+        if (opt.backend == "metal") {
+            std::cerr << "Metal backend requested but this build has no Metal support.\n";
+            return 2;
+        }
+#endif
+        if (opt.backend == "vulkan" || opt.backend == "cuda" || opt.backend == "opencl") {
+            std::cerr << "Backend '" << opt.backend << "' is not implemented in this build yet (Phase 2). Use auto/cpu"
+#if BLOODHOUND_HAS_METAL
+                      << "/metal"
+#endif
+                      << ".\n";
+            return 2;
+        }
+
+        if (opt.mode == "gen" || opt.mode == "generate") {
                     uint64_t v = parse_val_u64("--words", val);
                     if (v != 12 && v != 24) {
                         std::cerr << "--words in generate mode must be 12 or 24\n";
@@ -2819,6 +2842,7 @@ int main(int argc, char **argv) {
             else if (a == "--capacity") opt.capacity = need_u64("--capacity");
             else if (a == "--threads") opt.grid_threads = (uint32_t)need_u64("--threads");
             else if (a == "--cpu-pbkdf2") opt.cpu_pbkdf2 = true;
+            else if (a == "--backend") opt.backend = need("--backend");
             else if (a == "--info") opt.info = true;
             else if (a == "--forever" || a == "--infinite") opt.forever = true;
             else if (a == "--quiet") opt.quiet = true;
@@ -2944,6 +2968,27 @@ int main(int argc, char **argv) {
         // Generate checksum-valid BIP-39 phrases by brute-forcing entropy
         // counters. The entropy is all zero bytes except the final 8 bytes,
         // which hold the big-endian counter.
+        if (opt.backend != "auto" && opt.backend != "cpu" && opt.backend != "metal" &&
+            opt.backend != "vulkan" && opt.backend != "cuda" && opt.backend != "opencl") {
+            std::cerr << "Unknown --backend: " << opt.backend << " (expected auto|cpu|metal|vulkan|cuda|opencl)\n";
+            return 2;
+        }
+        if (opt.backend == "cpu") opt.cpu_pbkdf2 = true;
+#if !BLOODHOUND_HAS_METAL
+        if (opt.backend == "metal") {
+            std::cerr << "Metal backend requested but this build has no Metal support.\n";
+            return 2;
+        }
+#endif
+        if (opt.backend == "vulkan" || opt.backend == "cuda" || opt.backend == "opencl") {
+            std::cerr << "Backend '" << opt.backend << "' is not implemented in this build yet (Phase 2). Use auto/cpu"
+#if BLOODHOUND_HAS_METAL
+                      << "/metal"
+#endif
+                      << ".\n";
+            return 2;
+        }
+
         if (opt.mode == "gen" || opt.mode == "generate") {
             int nwords = opt.word_count;
             if (nwords != 12 && nwords != 24) {
