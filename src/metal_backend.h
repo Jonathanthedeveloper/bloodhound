@@ -1,4 +1,5 @@
 #pragma once
+#include "backend.h"
 #include "core_types.h"
 #include "util.h"
 #include <string>
@@ -7,20 +8,23 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(BLOODHOUND_USE_METAL) && BLOODHOUND_USE_METAL
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #endif
 
 namespace bloodhound {
 bool metal_available();
+BackendCaps metal_caps();
+std::unique_ptr<ComputeBackend> create_metal_backend();
 }
 
 bool run_fe_selftest(const std::string &exe, int n);
 bool run_secp_selftest(const std::string &exe, int n);
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(BLOODHOUND_USE_METAL) && BLOODHOUND_USE_METAL
 id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe);
 
 // GPU batched secp256k1 k*G: a reusable Metal context that maps N private keys
@@ -95,9 +99,8 @@ struct GpuPbkdf2 {
     bool init(const std::string &exe) {
         device = MTLCreateSystemDefaultDevice();
         if (!device) { std::cerr << "No Metal device\n"; return false; }
-        size_t slash = exe.find_last_of('/');
-        std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-        std::string path = dir + "/sha256_scan.metal";
+        std::string path = find_asset_path(exe, "sha256_scan.metal");
+        if (path.empty()) { std::cerr << "Cannot open sha256_scan.metal (looked next to executable and in src/)\n"; return false; }
         std::ifstream kf(path);
         if (!kf) { std::cerr << "Cannot open " << path << "\n"; return false; }
         std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());

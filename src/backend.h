@@ -1,6 +1,8 @@
 #pragma once
+#include "core_types.h"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,5 +26,47 @@ inline BackendKind parse_backend(const std::string& s) {
     if (s == "opencl") return BackendKind::OpenCL;
     return BackendKind::Auto;
 }
+
+class ComputeBackend {
+public:
+    virtual ~ComputeBackend() = default;
+    virtual const BackendCaps& caps() const = 0;
+
+    // Initialize checksum-scan (and optional PBKDF2) resources.
+    virtual bool init_scan(const std::string& exe,
+                           uint32_t grid_threads,
+                           uint32_t tg_size,
+                           uint64_t match_cap,
+                           const std::vector<uint16_t>& cand_words) {
+        (void)exe; (void)grid_threads; (void)tg_size;
+        (void)match_cap; (void)cand_words;
+        return false;
+    }
+
+    // Run one checksum-scan batch. Writes up to `match_cap` counters into
+    // `out_matches` and sets `out_total` to the total number of matches seen
+    // (which may exceed `match_cap` on overflow).
+    virtual bool scan_batch(const Params& params,
+                            std::vector<uint64_t>& out_matches,
+                            uint32_t& out_total) {
+        (void)params; (void)out_matches; (void)out_total;
+        return false;
+    }
+
+    // Optional GPU PBKDF2-HMAC-SHA512 batch derivation for BIP-39 seeds.
+    // Returns false if unsupported or on failure (caller can fall back to CPU).
+    virtual bool pbkdf2_batch(const std::vector<std::string>& phrases,
+                              size_t off, size_t n,
+                              unsigned char* out_seeds) {
+        (void)phrases; (void)off; (void)n; (void)out_seeds;
+        return false;
+    }
+
+    virtual std::string device_name() const { return caps().name; }
+};
+
+BackendCaps select_backend(BackendKind kind);
+bool backend_available(BackendKind kind);
+std::unique_ptr<ComputeBackend> create_backend(BackendKind kind);
 
 } // namespace bloodhound

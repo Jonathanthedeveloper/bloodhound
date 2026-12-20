@@ -56,6 +56,29 @@ struct SeedParams {
     uint32_t count;
 };
 
+struct FieldMap {
+    uint32_t w0, shr0, mask0, shl0;
+    uint32_t w1, shr1, mask1, shl1;
+};
+
+struct Params {
+    uint32_t base[8];
+    uint32_t checksum;
+    uint32_t ctr_shift[5];
+    uint32_t max_matches;
+    uint64_t start;
+    uint64_t count;
+    uint32_t nvar;
+    uint32_t cs_bits;
+    uint32_t var_cs_mask[5];
+    FieldMap maps[5];
+    // --- per-blank mask support (appended; keep 8-byte members last) ---
+    uint32_t use_cand;       // 1: decode blanks via mixed-radix candidate table
+    uint32_t cand_n[5];      // radix (candidate count) of each blank
+    uint32_t cand_off[5];    // offset of each blank's list in the candidate buffer
+    uint64_t cand_stride[5]; // product of earlier radices (field 0 changes fastest)
+};
+
 static const size_t SEED_STRIDE = 256;
 static const uint32_t SEED_TG = 128;
 static const size_t SEED_CHUNK = 32768;

@@ -25,11 +25,19 @@ elif command -v brew >/dev/null 2>&1; then
   fi
 fi
 
+OPENCL_FLAGS="-DBLOODHOUND_USE_OPENCL=0"
+OPENCL_LIBS=""
+if [ -d /System/Library/Frameworks/OpenCL.framework ]; then
+  OPENCL_FLAGS="-DBLOODHOUND_USE_OPENCL=1"
+  OPENCL_LIBS="-framework OpenCL"
+fi
+
 clang++ -std=c++17 -O3 -Wall -Wextra -pedantic -pthread \
-  src/bloodhound.mm src/metal_backend.mm src/cpu_backend.cpp src/backend.cpp \
+  src/bloodhound.mm src/metal_backend.mm src/opencl_backend.cpp \
+  src/vulkan_backend.cpp src/cpu_backend.cpp src/backend.cpp \
   -o bloodhound \
-  -framework Foundation -framework Metal \
+  -framework Foundation -framework Metal $OPENCL_LIBS \
   $OPENSSL_CFLAGS $OPENSSL_LIBS $SODIUM_CFLAGS $SODIUM_LIBS \
-  -DBLOODHOUND_USE_METAL=1
+  -DBLOODHOUND_USE_METAL=1 $OPENCL_FLAGS -DBLOODHOUND_USE_VULKAN=0 -DBLOODHOUND_USE_CUDA=0
 
 echo "built ./bloodhound"

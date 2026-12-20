@@ -5,6 +5,33 @@
 #include <functional>
 #include <thread>
 #include <algorithm>
+#include <fstream>
+
+inline std::string find_asset_path(const std::string &exe, const char *name) {
+    size_t slash = exe.find_last_of("/\\");
+    std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
+    std::string candidates[] = {
+        dir + "/" + name,
+        dir + "/src/" + name,
+        std::string("src/") + name
+    };
+    for (const auto &c : candidates) {
+        std::ifstream f(c);
+        if (f) return c;
+    }
+    return std::string();
+}
+
+// Cross-platform hint that the current worker thread runs latency-sensitive compute.
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
+inline void set_worker_thread_qos() {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+}
 
 inline std::string hex32(const unsigned char *p, size_t n) {
     static const char *h = "0123456789abcdef";

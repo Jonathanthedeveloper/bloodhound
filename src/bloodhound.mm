@@ -56,30 +56,8 @@
 #include <unordered_map>
 #include <vector>
 #include "util.h"
+#include "backend.h"
 #include "metal_backend.h"
-
-struct FieldMap {
-    uint32_t w0, shr0, mask0, shl0;
-    uint32_t w1, shr1, mask1, shl1;
-};
-
-struct Params {
-    uint32_t base[8];
-    uint32_t checksum;
-    uint32_t ctr_shift[5];
-    uint32_t max_matches;
-    uint64_t start;
-    uint64_t count;
-    uint32_t nvar;
-    uint32_t cs_bits;
-    uint32_t var_cs_mask[5];
-    FieldMap maps[5];
-    // --- per-blank mask support (appended; keep 8-byte members last) ---
-    uint32_t use_cand;       // 1: decode blanks via mixed-radix candidate table
-    uint32_t cand_n[5];      // radix (candidate count) of each blank
-    uint32_t cand_off[5];    // offset of each blank's list in the candidate buffer
-    uint64_t cand_stride[5]; // product of earlier radices (field 0 changes fastest)
-};
 
 
 
@@ -97,53 +75,7 @@ struct SeedSlot {
 static std::vector<std::string> g_words;
 static std::unordered_map<std::string, int> g_index;
 
-// Canonical NFC form for the accented letters used in BIP-39 wordlists. The
-// official wordlists are distributed in NFD (e.g. "a" + U+0301); recompose the
-// common base+combining sequences so word lookups succeed regardless of how a
-// word was typed.
-static std::string to_nfc(const std::string &s) {
-    struct Comp { unsigned char base; unsigned char cc; const char *repl; };
-    static const Comp comp[] = {
-        {'a', 0x81, "\xc3\xa1"}, // á
-        {'e', 0x81, "\xc3\xa9"}, // é
-        {'i', 0x81, "\xc3\xad"}, // í
-        {'o', 0x81, "\xc3\xb3"}, // ó
-        {'u', 0x81, "\xc3\xba"}, // ú
-        {'n', 0x83, "\xc3\xb1"}, // ñ
-        {'u', 0x83, "\xc3\xbc"}, // ü
-        {'c', 0x81, "\xc3\xa7"}, // ç
-        {'y', 0x81, "\xc3\xbd"}, // ý
-        {'a', 0x80, "\xc3\xa0"}, // à
-        {'e', 0x80, "\xc3\xa8"}, // è
-        {'i', 0x80, "\xc3\xac"}, // ì
-        {'o', 0x80, "\xc3\xb4"}, // ô
-        {'u', 0x80, "\xc3\xb9"}, // ù
-        {'s', 0x83, "\xc3\x9f"}, // ß
-        {'y', 0x80, "\xc3\xbf"}, // ÿ
-    };
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < 0x80 && i + 2 < s.size() && (unsigned char)s[i + 1] == 0xCC) {
-            unsigned char m = (unsigned char)s[i + 2];
-            if (m >= 0x80 && m <= 0xBF) {
-                bool matched = false;
-                for (const Comp &p : comp) {
-                    if (p.base == c && p.cc == m) {
-                        out += p.repl;
-                        i += 2;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (matched) continue;
-            }
-        }
-        out += s[i];
-    }
-    return out;
-}
+#include "encoding.h"
 
 static bool load_wordlist(const char *argv0, const std::string &path) {
     std::string p = path;
@@ -199,18 +131,6 @@ static bool load_wordlist(const char *argv0, const std::string &path) {
     return true;
 }
 
-static bool parse_u64(const std::string &s, uint64_t &out) {
-    if (s.empty() || s[0] == '-' || s[0] == '+') return false;
-    char *end = nullptr;
-    errno = 0;
-    // Base 10: a leading zero must not silently mean octal.
-    unsigned long long v = strtoull(s.c_str(), &end, 10);
-    if (errno != 0 || !end || *end != '\0') return false;
-    out = (uint64_t)v;
-    return true;
-}
-
-
 #include "core_types.h"
 
 static std::vector<PathStep> parse_path_steps(const std::string &p) {
@@ -243,121 +163,6 @@ static bool path_all_hardened(const std::vector<PathStep> &path) {
     return true;
 }
 
-static const char *B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-
-static std::string base58_encode(const unsigned char *data, size_t len);
-
-static bool base58_decode32(const std::string &s, unsigned char out[32]) {
-    unsigned char b[32];
-    memset(b, 0, sizeof(b));
-    for (unsigned char ch : s) {
-        const char *pos = strchr(B58, ch);
-        if (!pos) return false;
-        unsigned int carry = (unsigned int)(pos - B58);
-        for (int i = 31; i >= 0; --i) {
-            carry += (unsigned int)b[i] * 58u;
-            b[i] = (unsigned char)(carry & 0xffu);
-            carry >>= 8;
-        }
-        if (carry != 0) return false; // too large for 32 bytes
-    }
-    if (base58_encode(b, 32) != s) return false; // non-canonical / too short
-    memcpy(out, b, 32);
-    return true;
-}
-
-static std::string base58_encode(const unsigned char *data, size_t len) {
-    std::vector<unsigned char> digits;
-    digits.reserve(len * 138 / 100 + 1);
-    for (size_t i = 0; i < len; ++i) {
-        unsigned int carry = data[i];
-        for (size_t j = 0; j < digits.size(); ++j) {
-            carry += (unsigned int)digits[j] << 8;
-            digits[j] = (unsigned char)(carry % 58);
-            carry /= 58;
-        }
-        while (carry) {
-            digits.push_back((unsigned char)(carry % 58));
-            carry /= 58;
-        }
-    }
-    for (size_t i = 0; i < len && data[i] == 0; ++i) digits.push_back(0);
-    std::string out;
-    out.reserve(digits.size());
-    for (size_t i = digits.size(); i > 0; --i) out.push_back(B58[digits[i - 1]]);
-    return out;
-}
-
-static bool base58_decode_vec(const std::string &s, std::vector<unsigned char> &out) {
-    if (s.empty()) return false;
-    std::vector<unsigned char> b; // little-endian base-256 accumulator
-    for (unsigned char ch : s) {
-        const char *pos = strchr(B58, ch);
-        if (!pos) return false;
-        unsigned int carry = (unsigned int)(pos - B58);
-        for (size_t i = 0; i < b.size(); ++i) {
-            carry += (unsigned int)b[i] * 58u;
-            b[i] = (unsigned char)(carry & 0xffu);
-            carry >>= 8;
-        }
-        while (carry) {
-            b.push_back((unsigned char)(carry & 0xffu));
-            carry >>= 8;
-        }
-    }
-    size_t zeros = 0;
-    while (zeros < s.size() && s[zeros] == '1') ++zeros;
-    out.clear();
-    out.assign(zeros, 0);
-    for (auto it = b.rbegin(); it != b.rend(); ++it) out.push_back(*it);
-    return true;
-}
-
-static std::string base58check_encode(const unsigned char *payload, size_t len) {
-    std::vector<unsigned char> buf(payload, payload + len);
-    unsigned char h1[SHA256_DIGEST_LENGTH], h2[SHA256_DIGEST_LENGTH];
-    SHA256(payload, len, h1);
-    SHA256(h1, SHA256_DIGEST_LENGTH, h2);
-    buf.insert(buf.end(), h2, h2 + 4);
-    return base58_encode(buf.data(), buf.size());
-}
-
-static bool base58check_decode(const std::string &s, std::vector<unsigned char> &payload) {
-    std::vector<unsigned char> buf;
-    if (!base58_decode_vec(s, buf) || buf.size() < 5) return false;
-    size_t plen = buf.size() - 4;
-    unsigned char h1[SHA256_DIGEST_LENGTH], h2[SHA256_DIGEST_LENGTH];
-    SHA256(buf.data(), plen, h1);
-    SHA256(h1, SHA256_DIGEST_LENGTH, h2);
-    if (memcmp(buf.data() + plen, h2, 4) != 0) return false;
-    payload.assign(buf.begin(), buf.begin() + (long)plen);
-    return true;
-}
-
-static std::string lower_str(std::string s) {
-    for (char &c : s) c = (char)std::tolower((unsigned char)c);
-    return s;
-}
-
-static bool parse_eth_address(const std::string &s, unsigned char out[20]) {
-    std::string t = s;
-    if (t.size() >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) t = t.substr(2);
-    if (t.size() != 40) return false;
-    for (size_t i = 0; i < 20; ++i) {
-        int hi = -1, lo = -1;
-        char a = t[2 * i], b = t[2 * i + 1];
-        if (a >= '0' && a <= '9') hi = a - '0';
-        else if (a >= 'a' && a <= 'f') hi = a - 'a' + 10;
-        else if (a >= 'A' && a <= 'F') hi = a - 'A' + 10;
-        if (b >= '0' && b <= '9') lo = b - '0';
-        else if (b >= 'a' && b <= 'f') lo = b - 'a' + 10;
-        else if (b >= 'A' && b <= 'F') lo = b - 'A' + 10;
-        if (hi < 0 || lo < 0) return false;
-        out[i] = (unsigned char)((hi << 4) | lo);
-    }
-    return true;
-}
-
 static bool keccak256(const unsigned char *data, size_t len, unsigned char out[32]) {
     static EVP_MD *md = EVP_MD_fetch(nullptr, "KECCAK-256", nullptr);
     if (!md) return false;
@@ -387,411 +192,6 @@ static bool sha3_256(const unsigned char *data, size_t len, unsigned char out[32
 
 static bool blake2b_256(const unsigned char *data, size_t len, unsigned char out[32]) {
     return crypto_generichash(out, 32, data, len, nullptr, 0) == 0;
-}
-
-static uint32_t bech32_polymod(const std::vector<uint8_t> &v) {
-    static const uint32_t GEN[5] = {
-        0x3b6a57b2u, 0x26508e6du, 0x1ea119fau, 0x3d4233ddu, 0x2a1462b3u
-    };
-    uint32_t chk = 1;
-    for (uint8_t x : v) {
-        uint8_t top = (uint8_t)(chk >> 25);
-        chk = ((chk & 0x1ffffffu) << 5) ^ x;
-        for (int i = 0; i < 5; ++i) {
-            if ((top >> i) & 1u) chk ^= GEN[i];
-        }
-    }
-    return chk;
-}
-
-static const char *BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-
-// Convert bytes (8-bit) to 5-bit groups, padding the last group with zeros.
-static void bech32_8to5(const uint8_t *in, size_t n, std::vector<uint8_t> &out) {
-    int acc = 0, bits = 0;
-    for (size_t i = 0; i < n; ++i) {
-        acc = (acc << 8) | in[i];
-        bits += 8;
-        while (bits >= 5) {
-            bits -= 5;
-            out.push_back((uint8_t)((acc >> bits) & 31));
-        }
-    }
-    if (bits > 0) out.push_back((uint8_t)((acc << (5 - bits)) & 31));
-}
-
-static std::string bech32_encode_data(const std::string &hrp, const std::vector<uint8_t> &data5) {
-    std::vector<uint8_t> vals;
-    for (char c : hrp) vals.push_back((uint8_t)(c >> 5));
-    vals.push_back(0);
-    for (char c : hrp) vals.push_back((uint8_t)(c & 31));
-    for (uint8_t x : data5) vals.push_back(x);
-    for (int i = 0; i < 6; ++i) vals.push_back(0);
-    uint32_t mod = bech32_polymod(vals) ^ 1u;
-    std::vector<uint8_t> chk(6);
-    for (int i = 0; i < 6; ++i) chk[i] = (uint8_t)((mod >> (5 * (5 - i))) & 31);
-
-    std::string out = hrp + "1";
-    for (uint8_t x : data5) out.push_back(BECH32_CHARSET[x]);
-    for (uint8_t x : chk) out.push_back(BECH32_CHARSET[x]);
-    return out;
-}
-
-// Encode a native SegWit v0 (P2WPKH) address. `prog` is the 20-byte program.
-static std::string bech32_encode_segwit(const std::string &hrp, const std::vector<uint8_t> &prog) {
-    std::vector<uint8_t> data5;
-    data5.push_back(0);
-    bech32_8to5(prog.data(), prog.size(), data5);
-    return bech32_encode_data(hrp, data5);
-}
-
-// Encode a 20-byte payload (Cosmos SDK style, no witness version).
-static std::string bech32_encode_20(const std::string &hrp, const uint8_t h20[20]) {
-    std::vector<uint8_t> data5;
-    bech32_8to5(h20, 20, data5);
-    return bech32_encode_data(hrp, data5);
-}
-
-// Core bech32 decoder: validates casing/charset/checksum, returns the HRP and
-// the data groups (checksum stripped).
-static bool bech32_decode(const std::string &addr, std::string &hrp, std::vector<uint8_t> &data5) {
-    bool has_lower = false, has_upper = false;
-    for (unsigned char c : addr) {
-        if (c >= 'a' && c <= 'z') has_lower = true;
-        else if (c >= 'A' && c <= 'Z') has_upper = true;
-        else if (c < 33 || c > 126) return false;
-    }
-    if (has_lower && has_upper) return false;
-    std::string s = lower_str(addr);
-    if (s.size() < 8 || s.size() > 90) return false;
-    size_t sep = s.rfind('1');
-    if (sep == std::string::npos || sep == 0 || sep + 7 > s.size()) return false;
-    hrp = s.substr(0, sep);
-    data5.clear();
-    for (size_t i = sep + 1; i < s.size(); ++i) {
-        const char *p = strchr(BECH32_CHARSET, s[i]);
-        if (!p) return false;
-        data5.push_back((uint8_t)(p - BECH32_CHARSET));
-    }
-
-    std::vector<uint8_t> pm;
-    for (char c : hrp) pm.push_back((uint8_t)(c >> 5));
-    pm.push_back(0);
-    for (char c : hrp) pm.push_back((uint8_t)(c & 31));
-    pm.insert(pm.end(), data5.begin(), data5.end());
-    if (bech32_polymod(pm) != 1u) return false; // bech32, not bech32m
-    if (data5.size() < 6) return false;
-    data5.resize(data5.size() - 6);
-    return true;
-}
-
-// Decode a native SegWit v0 (P2WPKH) address, extracting its 20-byte program.
-// `expect_hrp` is "bc" (Bitcoin) or "ltc" (Litecoin).
-static bool bech32_decode_p2wpkh(const std::string &addr, const std::string &expect_hrp,
-                                 std::vector<uint8_t> &prog) {
-    std::string hrp;
-    std::vector<uint8_t> d5;
-    if (!bech32_decode(addr, hrp, d5)) return false;
-    if (hrp != expect_hrp) return false;
-    if (d5.empty() || d5[0] != 0) return false; // witness version 0 only
-
-    std::vector<uint8_t> out;
-    int acc = 0, bits = 0;
-    for (size_t i = 1; i < d5.size(); ++i) {
-        acc = (acc << 5) | d5[i];
-        bits += 5;
-        while (bits >= 8) {
-            bits -= 8;
-            out.push_back((uint8_t)((acc >> bits) & 0xff));
-        }
-    }
-    if (bits >= 5) return false;
-    if (bits > 0 && ((acc << (8 - bits)) & 0xff) != 0) return false;
-    if (out.size() != 20) return false;
-    prog = out;
-    return true;
-}
-
-// Decode a Cosmos SDK style bech32 address (20-byte payload, no witness byte).
-static bool bech32_decode_20(const std::string &addr, const std::string &expect_hrp, uint8_t out[20]) {
-    std::string hrp;
-    std::vector<uint8_t> d5;
-    if (!bech32_decode(addr, hrp, d5)) return false;
-    if (hrp != expect_hrp) return false;
-
-    std::vector<uint8_t> outv;
-    int acc = 0, bits = 0;
-    for (uint8_t x : d5) {
-        acc = (acc << 5) | x;
-        bits += 5;
-        while (bits >= 8) {
-            bits -= 8;
-            outv.push_back((uint8_t)((acc >> bits) & 0xff));
-        }
-    }
-    if (bits >= 5) return false;
-    if (bits > 0 && ((acc << (8 - bits)) & 0xff) != 0) return false;
-    if (outv.size() != 20) return false;
-    memcpy(out, outv.data(), 20);
-    return true;
-}
-
-// Extract just the HRP of a bech32-like string without validating the checksum.
-static bool bech32_extract_hrp(const std::string &addr, std::string &hrp) {
-    std::string s = lower_str(addr);
-    size_t sep = s.rfind('1');
-    if (sep == std::string::npos || sep == 0) return false;
-    hrp = s.substr(0, sep);
-    return true;
-}
-
-// ---------------- Ripple (XRP Ledger) base58check ----------------
-static const char *RPL58 = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
-
-static std::string base58_encode_alpha(const unsigned char *data, size_t len, const char *alpha) {
-    std::vector<unsigned char> digits;
-    digits.reserve(len * 138 / 100 + 1);
-    for (size_t i = 0; i < len; ++i) {
-        unsigned int carry = data[i];
-        for (size_t j = 0; j < digits.size(); ++j) {
-            carry += (unsigned int)digits[j] << 8;
-            digits[j] = (unsigned char)(carry % 58);
-            carry /= 58;
-        }
-        while (carry) {
-            digits.push_back((unsigned char)(carry % 58));
-            carry /= 58;
-        }
-    }
-    for (size_t i = 0; i < len && data[i] == 0; ++i) digits.push_back(0);
-    std::string out;
-    out.reserve(digits.size());
-    for (size_t i = digits.size(); i > 0; --i) out.push_back(alpha[digits[i - 1]]);
-    return out;
-}
-
-static bool base58_decode_vec_alpha(const std::string &s, const char *alpha,
-                                    std::vector<unsigned char> &out) {
-    if (s.empty()) return false;
-    std::vector<unsigned char> b;
-    for (unsigned char ch : s) {
-        const char *pos = strchr(alpha, ch);
-        if (!pos) return false;
-        unsigned int carry = (unsigned int)(pos - alpha);
-        for (size_t i = 0; i < b.size(); ++i) {
-            carry += (unsigned int)b[i] * 58u;
-            b[i] = (unsigned char)(carry & 0xffu);
-            carry >>= 8;
-        }
-        while (carry) {
-            b.push_back((unsigned char)(carry & 0xffu));
-            carry >>= 8;
-        }
-    }
-    size_t zeros = 0;
-    while (zeros < s.size() && s[zeros] == alpha[0]) ++zeros;
-    out.clear();
-    out.assign(zeros, 0);
-    for (auto it = b.rbegin(); it != b.rend(); ++it) out.push_back(*it);
-    return true;
-}
-
-static std::string base58check_encode_alpha(const char *alpha, const unsigned char *payload, size_t len) {
-    std::vector<unsigned char> buf(payload, payload + len);
-    unsigned char h1[SHA256_DIGEST_LENGTH], h2[SHA256_DIGEST_LENGTH];
-    SHA256(payload, len, h1);
-    SHA256(h1, SHA256_DIGEST_LENGTH, h2);
-    buf.insert(buf.end(), h2, h2 + 4);
-    return base58_encode_alpha(buf.data(), buf.size(), alpha);
-}
-
-static bool base58check_decode_alpha(const char *alpha, const std::string &s,
-                                     std::vector<unsigned char> &payload) {
-    std::vector<unsigned char> buf;
-    if (!base58_decode_vec_alpha(s, alpha, buf) || buf.size() < 5) return false;
-    size_t plen = buf.size() - 4;
-    unsigned char h1[SHA256_DIGEST_LENGTH], h2[SHA256_DIGEST_LENGTH];
-    SHA256(buf.data(), plen, h1);
-    SHA256(h1, SHA256_DIGEST_LENGTH, h2);
-    if (memcmp(buf.data() + plen, h2, 4) != 0) return false;
-    payload.assign(buf.begin(), buf.begin() + (long)plen);
-    return true;
-}
-
-// ---------------- Bitcoin Cash CashAddr ----------------
-static const char *CASHADDR_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-
-static uint64_t cashaddr_polymod(const std::vector<uint8_t> &v) {
-    static const uint64_t GEN[5] = {
-        0x98f2bc8e61ULL, 0x79b76d99e2ULL, 0xf33e5fb3c4ULL,
-        0xae2eabe2a8ULL, 0x1e4f43e470ULL
-    };
-    uint64_t chk = 1;
-    for (uint8_t d : v) {
-        uint64_t top = chk >> 35;
-        chk = ((chk & 0x07ffffffffULL) << 5) ^ d;
-        for (int i = 0; i < 5; ++i) {
-            if ((top >> i) & 1u) chk ^= GEN[i];
-        }
-    }
-    return chk ^ 1;
-}
-
-static std::vector<uint8_t> cashaddr_expand(const std::string &hrp) {
-    std::vector<uint8_t> out;
-    for (char c : hrp) out.push_back((uint8_t)(c & 0x1f));
-    out.push_back(0);
-    return out;
-}
-
-// type: 0 = P2PKH, 1 = P2SH. hash: 20-byte hash160.
-static std::string cashaddr_encode(const std::string &hrp, int type,
-                                   const uint8_t hash[20]) {
-    std::vector<uint8_t> payload;
-    payload.push_back((uint8_t)(type << 3));
-    for (int i = 0; i < 20; ++i) payload.push_back(hash[i]);
-
-    std::vector<uint8_t> data5;
-    int acc = 0, bits = 0;
-    for (uint8_t b : payload) {
-        acc = (acc << 8) | b;
-        bits += 8;
-        while (bits >= 5) {
-            bits -= 5;
-            data5.push_back((uint8_t)((acc >> bits) & 31));
-        }
-    }
-    if (bits > 0) data5.push_back((uint8_t)((acc << (5 - bits)) & 31));
-
-    std::vector<uint8_t> ext = cashaddr_expand(hrp);
-    ext.insert(ext.end(), data5.begin(), data5.end());
-    for (int i = 0; i < 8; ++i) ext.push_back(0);
-    uint64_t mod = cashaddr_polymod(ext);
-
-    std::string out = hrp + ":";
-    for (uint8_t x : data5) out.push_back(CASHADDR_CHARSET[x]);
-    for (int i = 0; i < 8; ++i) out.push_back(CASHADDR_CHARSET[(mod >> (5 * (7 - i))) & 31]);
-    return out;
-}
-
-// Decode a CashAddr; requires the "bitcoincash:" prefix. Returns type (0/1)
-// and 20-byte hash.
-static bool cashaddr_decode(const std::string &addr, const std::string &hrp, int &type,
-                            uint8_t hash[20]) {
-    std::string s = lower_str(addr);
-    std::string want = hrp + ":";
-    if (s.rfind(want, 0) != 0) return false;
-    s = s.substr(want.size());
-    if (s.size() < 8) return false;
-
-    std::vector<uint8_t> vals;
-    for (char c : s) {
-        const char *p = strchr(CASHADDR_CHARSET, c);
-        if (!p) return false;
-        vals.push_back((uint8_t)(p - CASHADDR_CHARSET));
-    }
-
-    std::vector<uint8_t> ext = cashaddr_expand(hrp);
-    ext.insert(ext.end(), vals.begin(), vals.end());
-    if (cashaddr_polymod(ext) != 0) return false;
-
-    vals.resize(vals.size() - 8);
-    std::vector<uint8_t> bytes;
-    int acc = 0, bits = 0;
-    for (uint8_t x : vals) {
-        acc = (acc << 5) | x;
-        bits += 5;
-        while (bits >= 8) {
-            bits -= 8;
-            bytes.push_back((uint8_t)((acc >> bits) & 0xff));
-        }
-    }
-    if (bits >= 5) return false;
-    if (bits > 0 && ((acc << (8 - bits)) & 0xff) != 0) return false;
-    if (bytes.size() != 21) return false;
-    type = bytes[0] >> 3;
-    memcpy(hash, bytes.data() + 1, 20);
-    return true;
-}
-
-// ---------------- Stellar StrKey (base32 + CRC16-XModem) ----------------
-static const char *B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-
-static uint16_t crc16_xmodem(const unsigned char *data, size_t len) {
-    uint16_t crc = 0;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= (uint16_t)(data[i]) << 8;
-        for (int b = 0; b < 8; ++b) {
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
-        }
-    }
-    return crc;
-}
-
-static std::string base32_encode(const unsigned char *data, size_t len) {
-    std::string out;
-    int acc = 0, bits = 0;
-    for (size_t i = 0; i < len; ++i) {
-        acc = (acc << 8) | data[i];
-        bits += 8;
-        while (bits >= 5) {
-            bits -= 5;
-            out.push_back(B32[(acc >> bits) & 31]);
-        }
-    }
-    if (bits > 0) out.push_back(B32[(acc << (5 - bits)) & 31]);
-    return out;
-}
-
-static bool base32_decode(const std::string &s, std::vector<uint8_t> &out) {
-    int acc = 0, bits = 0;
-    for (char c : s) {
-        int v = -1;
-        if (c >= 'A' && c <= 'Z') v = c - 'A';
-        else if (c >= 'a' && c <= 'z') v = c - 'a';
-        else if (c >= '2' && c <= '7') v = c - '2' + 26;
-        if (v < 0) return false;
-        acc = (acc << 5) | v;
-        bits += 5;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back((uint8_t)((acc >> bits) & 0xff));
-        }
-    }
-    if (bits >= 5) return false;
-    return true;
-}
-
-// Stellar account ID (public key) StrKey address.
-static std::string stellar_address(const uint8_t pub[32]) {
-    uint8_t payload[35];
-    payload[0] = 6 << 3; // 0x30 = public key account ID
-    memcpy(payload + 1, pub, 32);
-    uint16_t crc = crc16_xmodem(payload, 33);
-    payload[33] = (uint8_t)(crc & 0xff);
-    payload[34] = (uint8_t)(crc >> 8);
-    return base32_encode(payload, sizeof(payload));
-}
-
-// Stellar secret (private seed) StrKey.
-static std::string stellar_secret(const uint8_t seed[32]) {
-    uint8_t payload[35];
-    payload[0] = 18 << 3; // 0x90 = secret seed
-    memcpy(payload + 1, seed, 32);
-    uint16_t crc = crc16_xmodem(payload, 33);
-    payload[33] = (uint8_t)(crc & 0xff);
-    payload[34] = (uint8_t)(crc >> 8);
-    return base32_encode(payload, sizeof(payload));
-}
-
-static bool stellar_decode_pub(const std::string &s, uint8_t pub[32]) {
-    std::vector<uint8_t> raw;
-    if (!base32_decode(s, raw) || raw.size() != 35) return false;
-    if (raw[0] != (6 << 3)) return false;
-    uint16_t crc = (uint16_t)(raw[33] | (raw[34] << 8));
-    if (crc16_xmodem(raw.data(), 33) != crc) return false;
-    memcpy(pub, raw.data() + 1, 32);
-    return true;
 }
 
 static bool mnemonic_to_seed(const std::string &phrase, unsigned char seed[64]) {
@@ -950,7 +350,6 @@ static bool bip32_derive_node(const unsigned char seed[64], const std::vector<Pa
 }
 
 static bool hash160(const unsigned char *data, size_t len, unsigned char out[20]);
-static std::string base58check_encode(const unsigned char *data, size_t len);
 
 // Serialize the account node at `path` as an extended public key (xpub).
 // Metadata (version/depth/fingerprint/child number) is filled in correctly, but
@@ -1435,12 +834,6 @@ static void fill_idx(uint64_t ctr, const SolverConfig &cfg, int idx[24]) {
         }
         idx[cfg.pos_for_field[g]] = (int)v;
     }
-}
-
-static bool checksum_valid_ctr(uint64_t ctr, const SolverConfig &cfg) {
-    int idx[24];
-    fill_idx(ctr, cfg, idx);
-    return checksum_valid_idx(idx, cfg.nwords);
 }
 
 // Reconstruct phrase without allocation-heavy parsing.
@@ -2342,40 +1735,7 @@ int main(int argc, char **argv) {
             else if (a == "--phrase") opt.phrase = need("--phrase");
             else if (a == "--words") {
                 std::string val = need("--words");
-                if (opt.backend != "auto" && opt.backend != "cpu" && opt.backend != "metal" &&
-            opt.backend != "vulkan" && opt.backend != "cuda" && opt.backend != "opencl") {
-            std::cerr << "Unknown --backend: " << opt.backend << " (expected auto|cpu|metal|vulkan|cuda|opencl)\n";
-            return 2;
-        }
-        if (opt.backend == "cpu") opt.cpu_pbkdf2 = true;
-#if !BLOODHOUND_HAS_METAL
-        if (opt.backend == "metal") {
-            std::cerr << "Metal backend requested but this build has no Metal support.\n";
-            return 2;
-        }
-#endif
-        if (opt.backend == "vulkan" || opt.backend == "cuda" || opt.backend == "opencl") {
-            std::cerr << "Backend '" << opt.backend << "' is not implemented in this build yet (Phase 2). Use auto/cpu"
-#if BLOODHOUND_HAS_METAL
-                      << "/metal"
-#endif
-                      << ".\n";
-            return 2;
-        }
-        std::string effective_backend = opt.backend;
-        if (effective_backend == "auto") {
-#if BLOODHOUND_HAS_METAL
-            effective_backend = "metal";
-#else
-            effective_backend = "cpu";
-#endif
-        }
-        if (effective_backend == "cpu") opt.cpu_pbkdf2 = true;
-        if (!opt.quiet && (opt.mode == "target" || opt.mode == "scan")) {
-            std::cerr << "backend=" << effective_backend << "\n";
-        }
-
-        if (opt.mode == "gen" || opt.mode == "generate") {
+                if (opt.mode == "gen" || opt.mode == "generate") {
                     uint64_t v = parse_val_u64("--words", val);
                     if (v != 12 && v != 24) {
                         std::cerr << "--words in generate mode must be 12 or 24\n";
@@ -2533,32 +1893,20 @@ int main(int argc, char **argv) {
             std::cerr << "Unknown --backend: " << opt.backend << " (expected auto|cpu|metal|vulkan|cuda|opencl)\n";
             return 2;
         }
-        if (opt.backend == "cpu") opt.cpu_pbkdf2 = true;
-#if !BLOODHOUND_HAS_METAL
-        if (opt.backend == "metal") {
-            std::cerr << "Metal backend requested but this build has no Metal support.\n";
+        auto requested_backend = bloodhound::parse_backend(opt.backend);
+        if (requested_backend != bloodhound::BackendKind::Auto &&
+            !bloodhound::backend_available(requested_backend)) {
+            std::cerr << "Backend '" << opt.backend << "' is not available in this build.\n";
             return 2;
         }
-#endif
-        if (opt.backend == "vulkan" || opt.backend == "cuda" || opt.backend == "opencl") {
-            std::cerr << "Backend '" << opt.backend << "' is not implemented in this build yet (Phase 2). Use auto/cpu"
-#if BLOODHOUND_HAS_METAL
-                      << "/metal"
-#endif
-                      << ".\n";
-            return 2;
-        }
-        std::string effective_backend = opt.backend;
-        if (effective_backend == "auto") {
-#if BLOODHOUND_HAS_METAL
-            effective_backend = "metal";
-#else
-            effective_backend = "cpu";
-#endif
-        }
+        auto active_caps = bloodhound::select_backend(requested_backend);
+        std::string effective_backend = active_caps.name;
         if (effective_backend == "cpu") opt.cpu_pbkdf2 = true;
         if (!opt.quiet && (opt.mode == "target" || opt.mode == "scan")) {
-            std::cerr << "backend=" << effective_backend << "\n";
+            std::cerr << "backend=" << effective_backend
+                      << " caps[checksum_scan=" << (active_caps.checksum_scan ? "1" : "0")
+                      << " pbkdf2=" << (active_caps.pbkdf2 ? "1" : "0")
+                      << " secp256k1=" << (active_caps.secp256k1 ? "1" : "0") << "]\n";
         }
 
         if (opt.mode == "gen" || opt.mode == "generate") {
@@ -2709,7 +2057,7 @@ int main(int argc, char **argv) {
             auto t0 = std::chrono::steady_clock::now();
 
             auto worker = [&]() {
-                (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+                set_worker_thread_qos();
                 int idx[24];
                 unsigned char seed[64];
                 uint64_t local = 0;
@@ -2860,7 +2208,8 @@ int main(int argc, char **argv) {
         // EC scalar multiplies (comb kernel). Beats the CPU/hybrid paths ~2.3x.
         // --cpu-pbkdf2 forces the pure-CPU fallback; ed25519 and --xpub always
         // use the CPU/GPU-PBKDF2 consumer below.
-        bool secp_gpu_path = !opt.cpu_pbkdf2 && opt.mode == "target"
+        bool secp_gpu_path = (effective_backend == "metal")
+                             && !opt.cpu_pbkdf2 && opt.mode == "target"
                              && !target.is_xpub && !chain_is_ed25519(chain);
 #if !BLOODHOUND_HAS_METAL
         secp_gpu_path = false; // no Metal backend in this build
@@ -3008,7 +2357,9 @@ int main(int argc, char **argv) {
             if (opt.mode == "scan" && limit > 0) capacity = std::max<uint64_t>(capacity, std::min<uint64_t>(limit, 1ull << 20));
         }
 
+        const bool use_metal_fastpath = (effective_backend == "metal");
 #if BLOODHOUND_HAS_METAL
+        if (use_metal_fastpath) {
         // Metal setup.
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::cerr << "No Metal device available\n"; return 1; }
@@ -3142,7 +2493,7 @@ int main(int argc, char **argv) {
             // CPU worker: claim small ranges, derive PBKDF2 seed + chain keys.
             const size_t CPU_GRAIN = 256;
             auto cpu_worker = [&]() {
-                (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+                set_worker_thread_qos();
                 unsigned char seed[64];
                 while (!stop.load(std::memory_order_relaxed)) {
                     size_t c = cursor.fetch_add(CPU_GRAIN, std::memory_order_relaxed);
@@ -3184,7 +2535,7 @@ int main(int argc, char **argv) {
 
             // GPU driver: double-buffered PBKDF2 over claimed SEED_CHUNK ranges.
             auto gpu_driver = [&]() {
-                (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+                set_worker_thread_qos();
                 uint64_t job = 0;
                 bool gpu_err = false;
                 while (!stop.load(std::memory_order_relaxed)) {
@@ -3366,10 +2717,43 @@ int main(int argc, char **argv) {
             }
         }
 
-#else
-        // CPU fallback scan/target path (portable build / no Metal).
+        if (found) {
+            print_found(found_phrase, chain, addr_type, found_path, found_result);
+            return 0;
+        }
+        if (opt.mode == "target") {
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+            double rate = (elapsed > 0) ? (double)done / elapsed : 0.0;
+            std::cerr << "No match in scanned range. scanned=" << done
+                      << " checksum_matches=" << checksum_matches
+                      << " elapsed=" << elapsed << "s rate=" << (rate / 1e6) << " MH/s\n";
+            return 1;
+        }
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+        if (!opt.quiet) {
+            std::cerr << "Done. scanned=" << done << " checksum_matches=" << checksum_matches
+                      << " elapsed=" << elapsed << "s rate=" << (done / (elapsed > 0 ? elapsed : 1) / 1e6)
+                      << " MH/s\n";
+        }
+        return 0;
+        } // end if (use_metal_fastpath)
+#endif
+        // Unified backend dispatch path (OpenCL GPU, CPU, or future Vulkan/CUDA backends).
+        (void)use_metal_fastpath;
         (void)stop_at_limit;
-        const uint64_t total = count;
+        auto backend = bloodhound::create_backend(bloodhound::parse_backend(effective_backend));
+        if (!backend) {
+            std::cerr << "Failed to create backend '" << effective_backend << "'\n";
+            return 1;
+        }
+        uint64_t cap_alloc = std::max<uint64_t>(256, capacity);
+        if (!backend->init_scan(argv[0], opt.grid_threads, opt.tg_size, cap_alloc, cfg.cand_words)) {
+            std::cerr << "Failed to initialize backend '" << effective_backend << "'\n";
+            return 1;
+        }
+        if (!opt.quiet) {
+            std::cerr << "device=" << backend->device_name() << "\n";
+        }
         auto t_begin = std::chrono::steady_clock::now();
         uint64_t done_ctr = 0;
         uint64_t checksum_matches_local = 0;
@@ -3378,37 +2762,97 @@ int main(int argc, char **argv) {
         std::string found_phrase_local;
         std::string found_path_local;
         DerivedResult found_result_local;
-        for (uint64_t i = 0; i < total; ++i) {
+        std::vector<uint64_t> batch_matches;
+        std::vector<std::string> batch_phrases;
+        std::vector<unsigned char> batch_seeds;
+
+        while (done_ctr < count && !found_local) {
             if (opt.seconds > 0) {
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
                 if (elapsed >= opt.seconds) break;
             }
-            uint64_t ctr = opt.start + i;
-            if (!checksum_valid_ctr(ctr, cfg)) { done_ctr++; continue; }
-            checksum_matches_local++;
-            std::string phrase;
-            phrase_into(ctr, cfg, phrase);
-            if (opt.mode == "scan") {
-                std::cout << "match[" << printed_local << "] ctr=" << ctr << " " << phrase << "\n";
-                std::cout << std::flush;
-                printed_local++;
-                if (opt.have_limit && printed_local >= limit) { done_ctr = i + 1; break; }
-            } else {
-                // target (CPU-only portable path): derive and compare per-candidate.
-                unsigned char seed[64];
-                if (!mnemonic_to_seed(phrase, seed)) { done_ctr = i + 1; continue; }
-                for (size_t pi = 0; pi < paths.size(); ++pi) {
-                    DerivedResult dr;
-                    if (!derive_chain(seed, chain, addr_type, paths[pi], path_strs[pi], dr, target.is_xpub)) continue;
-                    if (derived_matches(dr, target)) { found_local=true; found_phrase_local=phrase; found_path_local=dr.path; found_result_local=dr; break; }
-                }
-                if (found_local) { done_ctr = i + 1; break; }
+            uint64_t chunk = std::min<uint64_t>(batch, count - done_ctr);
+            Params p{};
+            memcpy(p.base, cfg.base_words, sizeof(p.base));
+            p.checksum = cfg.checksum;
+            for (int g = 0; g < 5; ++g) {
+                p.ctr_shift[g] = cfg.ctr_shift[g];
+                p.var_cs_mask[g] = cfg.var_cs_mask[g];
+                p.maps[g] = cfg.maps[g];
+                p.cand_n[g] = cfg.cand_n[g];
+                p.cand_off[g] = cfg.cand_off[g];
+                p.cand_stride[g] = cfg.cand_stride[g];
             }
-            done_ctr = i + 1;
-            if ((i & 0xFFFF) == 0 && !opt.quiet) {
+            p.use_cand = cfg.use_cand ? 1u : 0u;
+            p.max_matches = (uint32_t)cap_alloc;
+            p.start = opt.start + done_ctr;
+            p.count = chunk;
+            p.nvar = (uint32_t)cfg.nvar;
+            p.cs_bits = (uint32_t)cfg.cs_bits;
+
+            uint32_t nm = 0;
+            if (!backend->scan_batch(p, batch_matches, nm)) {
+                std::cerr << "Backend scan error on '" << effective_backend << "'\n";
+                return 1;
+            }
+            if ((uint64_t)nm > cap_alloc) {
+                cap_alloc = (uint64_t)nm + 4096;
+                if (!backend->init_scan(argv[0], opt.grid_threads, opt.tg_size, cap_alloc, cfg.cand_words)) {
+                    std::cerr << "Backend re-init failed after overflow\n";
+                    return 1;
+                }
+                continue;
+            }
+            checksum_matches_local += nm;
+
+            if (opt.mode == "scan") {
+                for (size_t i = 0; i < batch_matches.size() && printed_local < limit; ++i) {
+                    std::string phrase;
+                    phrase_into(batch_matches[i], cfg, phrase);
+                    std::cout << "match[" << printed_local << "] ctr=" << batch_matches[i] << " " << phrase << "\n";
+                    std::cout << std::flush;
+                    ++printed_local;
+                }
+                done_ctr += chunk;
+                if (stop_at_limit && printed_local >= limit) break;
+            } else {
+                const size_t n = batch_matches.size();
+                batch_phrases.resize(n);
+                for (size_t i = 0; i < n; ++i) phrase_into(batch_matches[i], cfg, batch_phrases[i]);
+                bool have_gpu_seeds = false;
+                if (!opt.cpu_pbkdf2 && backend->caps().pbkdf2 && n > 0) {
+                    batch_seeds.resize(n * 64);
+                    have_gpu_seeds = backend->pbkdf2_batch(batch_phrases, 0, n, batch_seeds.data());
+                }
+                for (size_t i = 0; i < n && !found_local; ++i) {
+                    unsigned char seed_buf[64];
+                    const unsigned char *seed_ptr = nullptr;
+                    if (have_gpu_seeds) {
+                        seed_ptr = batch_seeds.data() + i * 64;
+                    } else {
+                        if (!mnemonic_to_seed(batch_phrases[i], seed_buf)) continue;
+                        seed_ptr = seed_buf;
+                    }
+                    for (size_t pi = 0; pi < paths.size(); ++pi) {
+                        DerivedResult dr;
+                        if (!derive_chain(seed_ptr, chain, addr_type, paths[pi], path_strs[pi], dr, target.is_xpub)) continue;
+                        if (derived_matches(dr, target)) {
+                            found_local = true;
+                            found_phrase_local = batch_phrases[i];
+                            found_path_local = dr.path;
+                            found_result_local = dr;
+                            break;
+                        }
+                    }
+                }
+                done_ctr += chunk;
+            }
+
+            if (!opt.quiet && !found_local) {
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
-                double rate = elapsed>0 ? (double)done_ctr/elapsed : 0.0;
-                std::cerr << "progress scanned=" << done_ctr << " matches=" << checksum_matches_local << " rate=" << (rate/1e6) << " M/s\n";
+                double rate = elapsed > 0 ? (double)done_ctr / elapsed : 0.0;
+                std::cerr << "progress scanned=" << done_ctr << " matches=" << checksum_matches_local
+                          << " rate=" << (rate / 1e6) << " M/s\n";
             }
         }
         {
@@ -3430,27 +2874,5 @@ int main(int argc, char **argv) {
             }
             return 0;
         }
-#endif
-#if BLOODHOUND_HAS_METAL
-        if (found) {
-            print_found(found_phrase, chain, addr_type, found_path, found_result);
-            return 0;
-        }
-        if (opt.mode == "target") {
-            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
-            double rate = (elapsed > 0) ? (double)done / elapsed : 0.0;
-            std::cerr << "No match in scanned range. scanned=" << done
-                      << " checksum_matches=" << checksum_matches
-                      << " elapsed=" << elapsed << "s rate=" << (rate / 1e6) << " MH/s\n";
-            return 1;
-        }
-        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
-        if (!opt.quiet) {
-            std::cerr << "Done. scanned=" << done << " checksum_matches=" << checksum_matches
-                      << " elapsed=" << elapsed << "s rate=" << (done / (elapsed > 0 ? elapsed : 1) / 1e6)
-                      << " MH/s\n";
-        }
-        return 0;
-#endif
     }
 }

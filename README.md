@@ -13,22 +13,45 @@
   <a href="#license">License</a>
 </p>
 
-Bloodhound is a BIP-39 recovery tool for 12/24-word phrases. It scans checksum-valid candidates on Apple Metal, derives seeds with hybrid GPU+CPU PBKDF2, and matches addresses across 22 chains. Templates are explicit — no hardcoded phrase or positions.
+Bloodhound is a BIP-39 recovery tool for 12/24-word phrases. It scans checksum-valid candidates on GPU (Metal, CUDA, Vulkan, or OpenCL) or CPU, derives seeds with PBKDF2, and matches addresses across 22 chains. Templates are explicit — no hardcoded phrase or positions.
 
 ## Install
 
-### macOS (Metal)
+### macOS (Metal + OpenCL)
 ```sh
 ./build.sh
 ```
 Requires Xcode command-line tools, plus Homebrew `openssl@3` and `libsodium`.
 
-### Portable CPU build (Linux / Windows / Termux)
+### Cross-platform CMake build (Linux / Windows / macOS)
+```sh
+cmake -S . -B build
+cmake --build build -j
+```
+Auto-detects available GPU backends (Metal on macOS, CUDA if `nvcc` is present, Vulkan if the Vulkan SDK + `glslc`/`glslangValidator` are present, and OpenCL if OpenCL headers/ICD are present). Requires a C++17 compiler, OpenSSL, and libsodium.
+
+### Portable CPU-only build (Linux / Windows / Termux)
 ```sh
 cmake -S . -B build -DBLOODHOUND_PORTABLE=ON
 cmake --build build -j
 ```
-Requires a C++17 compiler, OpenSSL, and libsodium. The portable build runs CPU-only (no Metal/CUDA yet); GPU backends are being added.
+On Android/Termux:
+```sh
+pkg install clang cmake openssl libsodium
+cmake -S . -B build -DBLOODHOUND_PORTABLE=ON
+cmake --build build -j
+```
+
+### Backends (`--backend`)
+
+| Backend | Checksum scan | PBKDF2 | secp256k1 | Platform / Notes |
+|---|:---:|:---:|:---:|---|
+| `auto` | yes | yes | yes | Picks Metal → CUDA → Vulkan → OpenCL → CPU |
+| `metal` | GPU | GPU+CPU | GPU | macOS Apple Silicon / AMD |
+| `cuda` | GPU | GPU | CPU | NVIDIA GPUs (`nvcc` auto-detected by CMake) |
+| `vulkan` | GPU | CPU | CPU | Cross-vendor GPUs (Vulkan SDK + `glslc`/`glslangValidator`) |
+| `opencl` | GPU | GPU | CPU | Cross-vendor GPUs (NVIDIA/AMD/Intel/Apple/ARM/PoCL) |
+| `cpu` | CPU | CPU | CPU | Always available everywhere |
 
 ## Usage
 
@@ -117,9 +140,27 @@ Only checksum-valid candidates are fully derived (~1/16 for 12-word, ~1/256 for 
 | 4 | years (not practical on one machine) | ~42 days |
 | 5 | not practical | not practical |
 
+## Testing
+
+Run the full unit + CLI test suite via CTest:
+
+```sh
+cmake -S . -B build -DBLOODHOUND_PORTABLE=ON
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+After building the Metal binary with `./build.sh`, you can also run the CLI suite and GPU selftests directly:
+
+```sh
+bash tests/cli_test.sh ./bloodhound
+./bloodhound fe-selftest --count 1024
+./bloodhound secp-selftest --count 200000
+```
+
 ## Contributing
 
-Small, focused fixes are welcome. Build with `./build.sh` and run `./bloodhound --help` (and `./bloodhound secp-selftest --count 200000` after Metal changes) before opening a pull request.
+Small, focused fixes are welcome. Run the test suite above (and `./bloodhound secp-selftest --count 200000` after Metal changes) before opening a pull request.
 
 ## License
 

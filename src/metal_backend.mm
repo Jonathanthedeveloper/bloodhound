@@ -32,14 +32,10 @@
 
 #if BLOODHOUND_HAS_METAL
 id<MTLLibrary> load_secp_library(id<MTLDevice> device, const std::string &exe) {
-    size_t slash = exe.find_last_of('/');
-    std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-    const char *name = "secp256k1.metal";
-    std::string candidates[] = {dir + "/" + name, dir + "/src/" + name, std::string("src/") + name};
-    std::ifstream kf;
-    std::string path;
-    for (const auto &c : candidates) { kf.open(c); if (kf) { path = c; break; } kf.clear(); }
-    if (!kf) { std::cerr << "Cannot open " << name << " (looked next to executable and in src/)\n"; return nil; }
+    std::string path = find_asset_path(exe, "secp256k1.metal");
+    if (path.empty()) { std::cerr << "Cannot open secp256k1.metal (looked next to executable and in src/)\n"; return nil; }
+    std::ifstream kf(path);
+    if (!kf) { std::cerr << "Cannot open " << path << "\n"; return nil; }
     std::string src((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
     NSError *err = nil;
     MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
@@ -284,9 +280,113 @@ bool gpu_secp_addresses(GpuSecp &gpu, const unsigned char *seeds, size_t n,
 
 
 namespace bloodhound {
+
+#if BLOODHOUND_HAS_METAL
+namespace {
+class MetalComputeBackend : public ComputeBackend {
+public:
+    MetalComputeBackend() : caps_(metal_caps()) {}
+
+    const BackendCaps& caps() const override { return caps_; }
+
+    bool init_scan(const std::string& exe,
+                   uint32_t grid_threads,
+                   uint32_t tg_size,
+                   uint64_t match_cap,
+                   const std::vector<uint16_t>& cand_words) override {
+        @autoreleasepool {
+            device_ = MTLCreateSystemDefaultDevice();
+            if (!device_) { std::cerr << "No Metal device available\n"; return false; }
+            std::string path = find_asset_path(exe, "sha256_scan.metal");
+            if (path.empty()) { std::cerr << "Cannot open sha256_scan.metal\n"; return false; }
+            std::ifstream kf(path);
+            if (!kf) return false;
+            std::string ksrc((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+            NSError *err = nil;
+            MTLCompileOptions *copts = [[MTLCompileOptions alloc] init];
+            copts.mathMode = MTLMathModeFast;
+            id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:ksrc.c_str()]
+                                                       options:copts error:&err];
+            if (!lib) {
+                std::cerr << "Failed to compile " << path << ": "
+                          << (err ? [[err localizedDescription] UTF8String] : "unknown") << "\n";
+                return false;
+            }
+            id<MTLFunction> fn = [lib newFunctionWithName:@"scan_generic_kernel"];
+            if (!fn) return false;
+            pso_ = [device_ newComputePipelineStateWithFunction:fn error:&err];
+            if (!pso_) return false;
+            queue_ = [device_ newCommandQueue];
+            if (!queue_) return false;
+            cap_ = std::max<uint64_t>(256, match_cap);
+            params_buf_ = [device_ newBufferWithLength:sizeof(Params) options:MTLResourceStorageModeShared];
+            count_buf_ = [device_ newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            match_buf_ = [device_ newBufferWithLength:(size_t)cap_ * sizeof(uint64_t) options:MTLResourceStorageModeShared];
+            size_t cc = std::max<size_t>(1, cand_words.size());
+            cand_buf_ = [device_ newBufferWithLength:cc * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            if (!cand_words.empty())
+                memcpy([cand_buf_ contents], cand_words.data(), cand_words.size() * sizeof(uint16_t));
+            tg_ = std::min<uint32_t>(tg_size > 0 ? tg_size : 256, (uint32_t)pso_.maxTotalThreadsPerThreadgroup);
+            grid_ = std::max<uint32_t>(grid_threads > 0 ? grid_threads : 262144, tg_);
+            grid_ = (grid_ / tg_) * tg_;
+            return true;
+        }
+    }
+
+    bool scan_batch(const Params& params,
+                    std::vector<uint64_t>& out_matches,
+                    uint32_t& out_total) override {
+        @autoreleasepool {
+            Params p = params;
+            p.max_matches = (uint32_t)cap_;
+            memcpy([params_buf_ contents], &p, sizeof(p));
+            uint32_t zero = 0;
+            memcpy([count_buf_ contents], &zero, sizeof(zero));
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_];
+            [enc setBuffer:params_buf_ offset:0 atIndex:0];
+            [enc setBuffer:count_buf_ offset:0 atIndex:1];
+            [enc setBuffer:match_buf_ offset:0 atIndex:2];
+            [enc setBuffer:cand_buf_ offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(grid_ / tg_, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(tg_, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] == MTLCommandBufferStatusError) return false;
+            out_total = *(const uint32_t*)[count_buf_ contents];
+            uint32_t take = std::min<uint32_t>(out_total, (uint32_t)cap_);
+            const uint64_t* raw = (const uint64_t*)[match_buf_ contents];
+            out_matches.assign(raw, raw + take);
+            return true;
+        }
+    }
+
+    std::string device_name() const override {
+        if (device_) return [[device_ name] UTF8String];
+        return "Metal";
+    }
+
+private:
+    BackendCaps caps_;
+    id<MTLDevice> device_ = nil;
+    id<MTLComputePipelineState> pso_ = nil;
+    id<MTLCommandQueue> queue_ = nil;
+    id<MTLBuffer> params_buf_ = nil;
+    id<MTLBuffer> count_buf_ = nil;
+    id<MTLBuffer> match_buf_ = nil;
+    id<MTLBuffer> cand_buf_ = nil;
+    uint64_t cap_ = 0;
+    uint32_t grid_ = 0;
+    uint32_t tg_ = 256;
+};
+} // namespace
+#endif
+
 bool metal_available() {
 #if BLOODHOUND_HAS_METAL
-    return true;
+    return MTLCreateSystemDefaultDevice() != nil;
 #else
     return false;
 #endif
@@ -298,5 +398,12 @@ BackendCaps metal_caps() {
     c.secp256k1 = true;
     c.name = "metal";
     return c;
+}
+std::unique_ptr<ComputeBackend> create_metal_backend() {
+#if BLOODHOUND_HAS_METAL
+    return std::make_unique<MetalComputeBackend>();
+#else
+    return nullptr;
+#endif
 }
 } // namespace bloodhound
