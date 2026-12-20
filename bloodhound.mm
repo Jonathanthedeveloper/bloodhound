@@ -887,7 +887,7 @@ static EC_GROUP *secp_group() {
     return group;
 }
 
-static bool secp_pubkey(const unsigned char priv[32], unsigned char *out,
+bool secp_pubkey(const unsigned char priv[32], unsigned char *out,
                         size_t out_cap, size_t &out_len, bool compressed) {
     EC_GROUP *group = secp_group();
     if (!group) return false;
@@ -2393,7 +2393,7 @@ static bool run_fe_selftest(const std::string &exe, int n) {
 // Precompute the windowed fixed-base table for the comb kernel: 64 four-bit
 // windows x 16 digits; entry [i][d] = (d * 2^(4i)) * G as affine X||Y (32 BE
 // bytes each). Digit 0 is the identity and left zero. 64 KiB total.
-static std::vector<unsigned char> build_comb_table() {
+std::vector<unsigned char> build_comb_table() {
     std::vector<unsigned char> tbl((size_t)64 * 16 * 64, 0);
     EC_GROUP *grp = EC_GROUP_new_by_curve_name(NID_secp256k1);
     BN_CTX *ctx = BN_CTX_new();
