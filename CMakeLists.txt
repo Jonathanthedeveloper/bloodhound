@@ -11,7 +11,7 @@ if(BLOODHOUND_PORTABLE)
   set(BLOODHOUND_METAL OFF)
 endif()
 
-set(BLOODHOUND_SRC bloodhound.mm)
+set(BLOODHOUND_SRC bloodhound.mm cpu_backend.cpp)
 
 add_executable(bloodhound ${BLOODHOUND_SRC})
 

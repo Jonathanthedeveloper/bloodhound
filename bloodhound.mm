@@ -2814,6 +2814,18 @@ int main(int argc, char **argv) {
                       << ".\n";
             return 2;
         }
+        std::string effective_backend = opt.backend;
+        if (effective_backend == "auto") {
+#if BLOODHOUND_HAS_METAL
+            effective_backend = "metal";
+#else
+            effective_backend = "cpu";
+#endif
+        }
+        if (effective_backend == "cpu") opt.cpu_pbkdf2 = true;
+        if (!opt.quiet && (opt.mode == "target" || opt.mode == "scan")) {
+            std::cerr << "backend=" << effective_backend << "\n";
+        }
 
         if (opt.mode == "gen" || opt.mode == "generate") {
                     uint64_t v = parse_val_u64("--words", val);
@@ -2987,6 +2999,18 @@ int main(int argc, char **argv) {
 #endif
                       << ".\n";
             return 2;
+        }
+        std::string effective_backend = opt.backend;
+        if (effective_backend == "auto") {
+#if BLOODHOUND_HAS_METAL
+            effective_backend = "metal";
+#else
+            effective_backend = "cpu";
+#endif
+        }
+        if (effective_backend == "cpu") opt.cpu_pbkdf2 = true;
+        if (!opt.quiet && (opt.mode == "target" || opt.mode == "scan")) {
+            std::cerr << "backend=" << effective_backend << "\n";
         }
 
         if (opt.mode == "gen" || opt.mode == "generate") {
